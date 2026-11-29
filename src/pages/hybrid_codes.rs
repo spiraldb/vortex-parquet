@@ -3,11 +3,17 @@
 //! Decode Parquet dictionary indices, including short bit-packed runs, in blocks.
 
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
+#[cfg(test)]
 use bytes::Bytes;
+#[cfg(test)]
 use parquet::encodings::rle::RleDecoder;
+#[cfg(test)]
 use vortex::error::VortexResult;
+#[cfg(test)]
 use vortex::error::vortex_ensure;
+#[cfg(test)]
 use vortex::error::vortex_err;
 
 #[cfg(all(
@@ -24,6 +30,7 @@ mod neon12;
 ))]
 mod neon14;
 
+#[cfg(test)]
 pub(super) fn decode(input: Bytes, bit_width: u8, count: usize) -> VortexResult<Vec<u32>> {
     vortex_ensure!(bit_width <= 32, "invalid dictionary bit width {bit_width}");
     let mut output = Vec::with_capacity(count);
@@ -57,63 +64,120 @@ pub(super) fn decode(input: Bytes, bit_width: u8, count: usize) -> VortexResult<
     Ok(output)
 }
 
-// Success guarantees that every output slot has been initialized. Failure may leave a prefix.
-fn decode_runs(mut input: &[u8], width: usize, mut output: &mut [MaybeUninit<u32>]) -> Option<()> {
-    if output.is_empty() {
-        return None;
+#[derive(Clone, Debug)]
+pub(super) enum Run {
+    Repeated { value: u32, count: usize },
+    Packed { range: Range<usize>, count: usize },
+}
+
+// The encoded fast path and canonical decoder use the same checked run boundaries.
+pub(super) struct RunParser<'a> {
+    bytes: &'a [u8],
+    input: &'a [u8],
+    width: usize,
+    pub(super) remaining: usize,
+}
+impl<'a> RunParser<'a> {
+    pub(super) fn new(bytes: &'a [u8], width: usize, remaining: usize) -> Self {
+        Self {
+            bytes,
+            input: bytes,
+            width,
+            remaining,
+        }
     }
-    while !output.is_empty() {
-        let header = read_header(&mut input)?;
+    pub(super) fn next(&mut self) -> Option<Run> {
+        let Self {
+            bytes,
+            input,
+            width,
+            remaining,
+        } = self;
+        if *remaining == 0 {
+            return None;
+        }
+        let header = read_header(input)?;
         let run = usize::try_from(header >> 1).ok()?;
         if run == 0 {
             return None;
         }
-        if header & 1 == 0 {
-            let bytes = width.div_ceil(8);
-            let value = input.get(..bytes)?;
-            let value = match bytes {
-                0 => 0,
-                1 => u32::from(value[0]),
-                2 => u32::from(u16::from_le_bytes(value.try_into().ok()?)),
-                3 => u32::from(value[0]) | (u32::from(value[1]) << 8) | (u32::from(value[2]) << 16),
-                4 => u32::from_le_bytes(value.try_into().ok()?),
-                _ => return None,
-            };
-            input = &input[bytes..];
-            let count = run.min(output.len());
-            let (values, rest) = output.split_at_mut(count);
-            values.fill(MaybeUninit::new(value));
-            output = rest;
+        let value = if header & 1 == 0 {
+            let nbytes = width.div_ceil(8);
+            let value = input.get(..nbytes)?;
+            let mut word = [0; 4];
+            word[..nbytes].copy_from_slice(value);
+            *input = &input[nbytes..];
+            Run::Repeated {
+                value: u32::from_le_bytes(word),
+                count: run.min(*remaining),
+            }
         } else {
-            let bytes = run.checked_mul(width)?;
-            let mut packed = input.get(..bytes)?;
-            input = &input[bytes..];
+            let nbytes = run.checked_mul(*width)?;
             let count = run.checked_mul(8)?;
             if count > i32::MAX as usize {
                 return None;
             }
-            let count = count.min(output.len());
-            let (values, rest) = output.split_at_mut(count);
-            let (blocks, tail) = values.as_chunks_mut::<32>();
-            for block in blocks {
-                unpack_block(packed, block, width);
-                packed = &packed[width * 4..];
+            input.get(..nbytes)?;
+            let start = bytes.len() - input.len();
+            let count = count.min(*remaining);
+            *input = &input[nbytes..];
+            Run::Packed {
+                range: start..start + nbytes,
+                count,
             }
-            if !tail.is_empty() {
-                let bytes = (tail.len() * width).div_ceil(8);
-                let mut padded = [0u8; 128];
-                padded[..bytes].copy_from_slice(&packed[..bytes]);
-                let mut decoded = [MaybeUninit::uninit(); 32];
-                unpack_block(&padded, &mut decoded, width);
-                tail.copy_from_slice(&decoded[..tail.len()]);
+        };
+        *remaining -= match value {
+            Run::Repeated { count, .. } | Run::Packed { count, .. } => count,
+        };
+        Some(value)
+    }
+}
+
+pub(super) fn parse_runs(bytes: &[u8], width: usize, remaining: usize) -> Option<Vec<Run>> {
+    let mut parser = RunParser::new(bytes, width, remaining);
+    let mut runs = Vec::new();
+    while parser.remaining != 0 {
+        runs.push(parser.next()?);
+    }
+    Some(runs)
+}
+
+// Success guarantees every requested output slot was initialized.
+#[cfg(test)]
+fn decode_runs(input: &[u8], width: usize, mut output: &mut [MaybeUninit<u32>]) -> Option<()> {
+    if output.is_empty() {
+        return None;
+    }
+    for run in parse_runs(input, width, output.len())? {
+        let count = match &run {
+            Run::Repeated { count, .. } | Run::Packed { count, .. } => *count,
+        };
+        let (values, rest) = output.split_at_mut(count);
+        match run {
+            Run::Repeated { value, .. } => values.fill(MaybeUninit::new(value)),
+            Run::Packed { range, .. } => {
+                let mut packed = &input[range];
+                let (blocks, tail) = values.as_chunks_mut::<32>();
+                for block in blocks {
+                    unpack_block(packed, block, width);
+                    packed = &packed[width * 4..];
+                }
+                if !tail.is_empty() {
+                    let bytes = (tail.len() * width).div_ceil(8);
+                    let mut padded = [0; 128];
+                    padded[..bytes].copy_from_slice(&packed[..bytes]);
+                    let mut decoded = [MaybeUninit::uninit(); 32];
+                    unpack_block(&padded, &mut decoded, width);
+                    tail.copy_from_slice(&decoded[..tail.len()]);
+                }
             }
-            output = rest;
         }
+        output = rest;
     }
     Some(())
 }
 
-fn read_header(input: &mut &[u8]) -> Option<u32> {
+pub(super) fn read_header(input: &mut &[u8]) -> Option<u32> {
     let first = *input.first()?;
     *input = &input[1..];
     if first < 128 {
@@ -137,7 +201,7 @@ fn read_header(input: &mut &[u8]) -> Option<u32> {
 // Every successful call initializes all 32 output slots.
 // Compile each bit width into fixed shifts and word loads. A complete 32-code block occupies
 // exactly width * 4 bytes; callers validate that range or supply a zero-padded tail buffer.
-fn unpack_block(input: &[u8], output: &mut [MaybeUninit<u32>; 32], width: usize) {
+pub(super) fn unpack_block(input: &[u8], output: &mut [MaybeUninit<u32>; 32], width: usize) {
     macro_rules! dispatch {
         ($($width:literal),*) => {
             match width {

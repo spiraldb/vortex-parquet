@@ -38,6 +38,8 @@ memchr = "2"
 # `std::sync::Mutex` is disallowed by clippy.toml, following Vortex.
 parking_lot = "0.12"
 simdutf8 = "0.1.5"
+# Decode directly into the retained page allocation, with reusable decoder-only contexts.
+zstd = { version = "=0.14.5", default-features = false }
 # `experimental` is doc-hidden and carries no semver guarantee. It is what makes the page and encoding
 # layer (`encodings::rle::RleDecoder`) reachable from outside the crate, which is what `pages.rs`
 # needs; `column::page::{Page, PageReader}` are public without it.
