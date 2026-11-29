@@ -28,6 +28,7 @@ use arrow_array::UInt32Array;
 use arrow_array::builder::Int32Builder;
 use arrow_array::builder::ListBuilder;
 use arrow_array_vortex::BooleanArray;
+use arrow_array_vortex::Int32Array as VortexInt32Array;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
@@ -50,15 +51,18 @@ use parquet::thrift::TSerializable;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
+use vortex::array::ExecutionStep;
 use vortex::array::IntoArray;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::arrays::Dict;
+use vortex::array::arrays::ScalarFn;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::optimizer::kernels::ArrayKernelsExt;
+use vortex::array::stats::StatsProviderExt;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::vtable::VTable;
 use vortex::arrow::ArrowSessionExt;
@@ -264,6 +268,171 @@ fn write_parquet_with_properties(batch: &RecordBatch, properties: WriterProperti
     writer.write(batch).unwrap();
     writer.close().unwrap();
     ByteBuffer::copy_from(bytes)
+}
+
+#[test]
+fn page_null_counts_reach_native_statistics_before_value_execution() {
+    use vortex::array::arrays::dict::DictArraySlotsExt;
+    use vortex_parquet::pages::ParquetRleDictionary;
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let expected = (0..4096)
+            .map(|i| (i % 17 != 3).then_some(i % 4))
+            .collect::<Vec<_>>();
+        let nulls = expected.iter().filter(|v| v.is_none()).count();
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "value",
+            Arc::new(Int32Array::from(expected.clone())) as ArrowArrayRef,
+            true,
+        )])
+        .unwrap();
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for statistics in [EnabledStatistics::Page, EnabledStatistics::None] {
+                for header_statistics in [false, true] {
+                    let properties = WriterProperties::builder()
+                        .set_writer_version(version)
+                        .set_statistics_enabled(statistics)
+                        .set_write_page_header_statistics(header_statistics)
+                        .set_dictionary_enabled(true)
+                        .set_max_row_group_row_count(Some(expected.len()))
+                        .set_data_page_row_count_limit(expected.len())
+                        .set_compression(Compression::ZSTD(Default::default()))
+                        .build();
+                    let result = scan(
+                        &session,
+                        open(&session, write_parquet_with_properties(&batch, properties))
+                            .await
+                            .unwrap(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    let page = result
+                        .depth_first_traversal()
+                        .find(|a| a.is::<ParquetRleDictionary>())
+                        .expect("actual lazy dictionary data page");
+                    assert_eq!(page.len(), expected.len());
+                    let known = version == WriterVersion::PARQUET_2_0
+                        || statistics == EnabledStatistics::Page;
+                    let count = page.statistics().get_as::<usize>(Stat::NullCount);
+                    if known {
+                        assert_eq!(
+                            count,
+                            Precision::exact(nulls),
+                            "version={version:?}, statistics={statistics:?}"
+                        );
+                    } else {
+                        assert!(!matches!(count, Precision::Exact(_)));
+                    }
+                    let dict = page
+                        .execute_until::<Dict>(&mut session.create_execution_ctx())
+                        .unwrap();
+                    assert!(dict.is::<Dict>());
+                    let valid = dict.as_::<Dict>().codes().validity().unwrap();
+                    let presence = valid.as_array().expect("encoded independent presence");
+                    assert_eq!(presence.dtype(), &DType::Bool(Nullability::NonNullable));
+                    let count = presence.statistics().get_as::<usize>(Stat::Sum);
+                    if known {
+                        assert_eq!(count, Precision::exact(expected.len() - nulls));
+                        assert_eq!(
+                            presence.statistics().get_as::<bool>(Stat::Min),
+                            Precision::exact(false)
+                        );
+                        assert_eq!(
+                            presence.statistics().get_as::<bool>(Stat::Max),
+                            Precision::exact(true)
+                        );
+                    } else {
+                        assert!(!matches!(count, Precision::Exact(_)));
+                    }
+                    let actual = dict
+                        .execute_arrow(None, &mut session.create_execution_ctx())
+                        .unwrap();
+                    assert_eq!(
+                        actual
+                            .as_any()
+                            .downcast_ref::<VortexInt32Array>()
+                            .unwrap()
+                            .iter()
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn row_group_null_counts_do_not_become_individual_page_counts() {
+    use vortex::array::arrays::dict::DictArraySlotsExt;
+    use vortex_parquet::pages::ParquetRleDictionary;
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let expected = (0..4096)
+            .map(|i| (i % 17 != 3).then_some(i % 4))
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "value",
+            Arc::new(Int32Array::from(expected.clone())) as ArrowArrayRef,
+            true,
+        )])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_write_page_header_statistics(false)
+            .set_dictionary_enabled(true)
+            .set_max_row_group_row_count(Some(expected.len()))
+            .set_data_page_row_count_limit(1024)
+            .set_write_batch_size(128)
+            .build();
+        let result = scan(
+            &session,
+            open(&session, write_parquet_with_properties(&batch, properties))
+                .await
+                .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pages = result
+            .depth_first_traversal()
+            .filter(|a| a.is::<ParquetRleDictionary>())
+            .collect::<Vec<_>>();
+        assert!(pages.len() > 1);
+        for page in pages {
+            assert!(page.len() < expected.len());
+            assert!(!matches!(
+                page.statistics().get_as::<usize>(Stat::NullCount),
+                Precision::Exact(_)
+            ));
+            let dict = page
+                .execute_until::<Dict>(&mut session.create_execution_ctx())
+                .unwrap();
+            let valid = dict.as_::<Dict>().codes().validity().unwrap();
+            assert!(!matches!(
+                valid
+                    .as_array()
+                    .unwrap()
+                    .statistics()
+                    .get_as::<usize>(Stat::Sum),
+                Precision::Exact(_)
+            ));
+        }
+        let actual = result
+            .execute_arrow(None, &mut session.create_execution_ctx())
+            .unwrap();
+        let values = actual
+            .as_any()
+            .downcast_ref::<arrow_array_vortex::StructArray>()
+            .unwrap()
+            .column(0)
+            .as_any()
+            .downcast_ref::<VortexInt32Array>()
+            .unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+    })
 }
 
 #[derive(Clone)]
@@ -1115,6 +1284,137 @@ fn dictionary_pages_reduce_lazily_to_native_dict_for_property_driven_pushdown() 
 }
 
 #[test]
+fn widening_a_dictionary_page_retains_dictionary_encoding() {
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let values = Int16Array::from(vec![Some(10), Some(20), None, Some(10), Some(20), None]);
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "value",
+            Arc::new(values) as ArrowArrayRef,
+            true,
+        )])
+        .unwrap();
+        let result = scan(
+            &session,
+            open(&session, write_parquet(&batch, 6)).await.unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let page = result
+            .depth_first_traversal()
+            .find(|array| array.is::<ParquetRleDictionary>())
+            .expect("fixture must use dictionary encoding");
+        let mut ctx = session.create_execution_ctx();
+        let cast = page
+            .cast(DType::Primitive(PType::I32, Nullability::Nullable))
+            .unwrap()
+            .optimize_recursive(&session)
+            .unwrap();
+        let dictionary = cast.execute_until::<Dict>(&mut ctx).unwrap();
+        assert!(
+            dictionary.is::<Dict>(),
+            "numeric widening expanded the dictionary: {}",
+            dictionary.encoding_id()
+        );
+        assert_eq!(
+            dictionary.dtype(),
+            &DType::Primitive(PType::I32, Nullability::Nullable)
+        );
+        let actual = dictionary.execute_arrow(None, &mut ctx).unwrap();
+        let expected =
+            VortexInt32Array::from(vec![Some(10), Some(20), None, Some(10), Some(20), None]);
+        assert_eq!(
+            actual.as_any().downcast_ref::<VortexInt32Array>().unwrap(),
+            &expected
+        );
+    })
+}
+
+#[test]
+fn encoded_dictionary_presence_preserves_v1_v2_nulls_through_selection_and_widening() {
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let expected = (0..4099)
+            .map(|row| {
+                (row % 257 >= 9 && row % 31 != 7)
+                    .then(|| i16::try_from((row / 37 % 4) * 13 + 3).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "value",
+            Arc::new(Int16Array::from(expected.clone())) as ArrowArrayRef,
+            true,
+        )])
+        .unwrap();
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let bytes = write_parquet_with_properties(
+                &batch,
+                WriterProperties::builder()
+                    .set_writer_version(version)
+                    .set_dictionary_enabled(true)
+                    .set_max_row_group_row_count(Some(expected.len()))
+                    .set_data_page_row_count_limit(1025)
+                    .set_write_batch_size(129)
+                    .build(),
+            );
+            let result = scan(&session, open(&session, bytes).await.unwrap(), None)
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .depth_first_traversal()
+                    .any(|array| array.is::<ParquetRleDictionary>())
+            );
+            let start = 13;
+            let end = expected.len() - 7;
+            let mask = Mask::from_indices(end - start, (0..end - start).filter(|row| row % 7 != 3));
+            let selected = result
+                .apply(&get_item("value", root()))
+                .unwrap()
+                .slice(start..end)
+                .unwrap()
+                .filter(mask)
+                .unwrap()
+                .cast(DType::Primitive(PType::I32, Nullability::Nullable))
+                .unwrap();
+            assert_eq!(
+                selected.dtype(),
+                &DType::Primitive(PType::I32, Nullability::Nullable)
+            );
+            let oracle = (start..end)
+                .filter(|row| (row - start) % 7 != 3)
+                .map(|row| expected[row].map(i32::from))
+                .collect::<Vec<_>>();
+            let actual = selected
+                .clone()
+                .execute_arrow(None, &mut session.create_execution_ctx())
+                .unwrap();
+            assert_eq!(
+                actual.as_any().downcast_ref::<VortexInt32Array>().unwrap(),
+                &VortexInt32Array::from(oracle.clone()),
+                "{version:?}"
+            );
+            let actual = selected
+                .fill_null(-9i32)
+                .unwrap()
+                .execute_arrow(None, &mut session.create_execution_ctx())
+                .unwrap();
+            assert_eq!(
+                actual.as_any().downcast_ref::<VortexInt32Array>().unwrap(),
+                &VortexInt32Array::from(
+                    oracle
+                        .into_iter()
+                        .map(|v| Some(v.unwrap_or(-9)))
+                        .collect::<Vec<_>>()
+                ),
+                "{version:?} fill"
+            );
+        }
+    })
+}
+
+#[test]
 fn mixed_dictionary_and_plain_pages_share_native_dictionary_values() {
     block_on(|handle| async move {
         let session = VortexSession::default().with_handle(handle);
@@ -1199,6 +1499,37 @@ async fn string_dictionary_pages(session: &VortexSession) -> Vec<ArrayRef> {
         .collect::<Vec<_>>();
     assert_eq!(pages.len(), 2);
     pages
+}
+
+#[test]
+fn dictionary_string_execute_step_defers_gather_and_utf8_validation() {
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let pages = string_dictionary_pages(&session).await;
+        // This page references invalid UTF8. A single page step must expose work rather
+        // than execute that work recursively and raise the later validation error now.
+        let mut ctx = session.create_execution_ctx();
+        let (next, step) = ParquetRleDictionary::execute(
+            pages[1].clone().downcast::<ParquetRleDictionary>(),
+            &mut ctx,
+        )
+        .unwrap()
+        .into_parts();
+        assert!(matches!(step, ExecutionStep::Done));
+        assert_eq!(next.dtype(), pages[1].dtype());
+        assert_eq!(next.len(), pages[1].len());
+        assert!(next.is::<ScalarFn>());
+        assert!(
+            next.depth_first_traversal()
+                .any(|array| array.is::<Dict>() && array.dtype().is_binary())
+        );
+        let (_, prepare) =
+            <ScalarFn as VTable>::execute(next.clone().downcast::<ScalarFn>(), &mut ctx)
+                .unwrap()
+                .into_parts();
+        assert!(matches!(prepare, ExecutionStep::ExecuteSlot(0, _)));
+        assert!(next.execute::<Canonical>(&mut ctx).is_err());
+    })
 }
 
 #[test]
@@ -1868,6 +2199,141 @@ fn dynamic_filters_refine_footer_and_page_pruning_without_reloading_indexes() {
         assert_eq!(format.metrics().page_decodes(), 0);
         assert_eq!(format.metrics().arrow_decodes(), 0);
     })
+}
+
+#[test]
+fn row_groups_share_one_dynamic_proof_and_bind_fresh_page_statistics() {
+    use std::fmt::Display;
+    use std::fmt::Formatter;
+    use std::sync::atomic::AtomicUsize;
+
+    use vortex::expr::BoundExpression;
+    use vortex::expr::dynamic_expression;
+    use vortex::expr::is_null;
+    use vortex::expr::lt;
+    use vortex::expr::stats::StatsSessionExt;
+    use vortex::expr::stats::rewrite::StatsRewriteRule;
+    use vortex::functions::dynamic_expression::DynamicExpression;
+    use vortex::functions::dynamic_expression::DynamicExpressionSource;
+    use vortex::functions::dynamic_expression::input_field_name;
+    use vortex::scalar_fn::ScalarFnId;
+
+    #[derive(Debug)]
+    struct Source(AtomicI64);
+    impl Display for Source {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test-threshold")
+        }
+    }
+    impl DynamicExpressionSource for Source {
+        fn generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst).unsigned_abs()
+        }
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            let input = get_item(input_field_name(0), root());
+            or(
+                lt(input.clone(), lit(self.0.load(Ordering::SeqCst))),
+                is_null(input),
+            )
+            .bind(scope)
+        }
+    }
+    #[derive(Debug)]
+    struct CountProofs(Arc<AtomicUsize>);
+    impl StatsRewriteRule for CountProofs {
+        fn scalar_fn_id(&self) -> ScalarFnId {
+            DynamicExpression.id()
+        }
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+        fn falsify(
+            &self,
+            _expr: &BoundExpression,
+            _session: &VortexSession,
+        ) -> VortexResult<Option<BoundExpression>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None) // The real builtin constructs the proof after this observer declines.
+        }
+    }
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let constructions = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountProofs(Arc::clone(&constructions)));
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(25))
+            .set_data_page_row_count_limit(5)
+            .set_write_batch_size(5)
+            .set_dictionary_enabled(false)
+            .build();
+        let bytes = write_parquet_with_properties(&flat_table_n(400), properties);
+        let reader = ParquetFormat::new()
+            .open(FileHandle::new(
+                Arc::new(bytes.clone()),
+                bytes.len() as u64,
+                session.clone(),
+            ))
+            .await
+            .unwrap();
+        let source = Arc::new(Source(AtomicI64::new(31)));
+        let expr = dynamic_expression(
+            Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+            [get_item("id", root())],
+        )
+        .bind(reader.dtype())
+        .unwrap();
+        let first = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..31).all(|row| first.value(row)));
+        assert!((35..400).all(|row| !first.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        // A second independently opened file binds a fresh tree with the same types and source.
+        let other = ParquetFormat::new()
+            .open(FileHandle::new(
+                Arc::new(bytes.clone()),
+                bytes.len() as u64,
+                session.clone(),
+            ))
+            .await
+            .unwrap();
+        let other_expr = dynamic_expression(
+            Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+            [get_item("id", root())],
+        )
+        .bind(other.dtype())
+        .unwrap();
+        let other_mask = other
+            .pruning_evaluation(&(0..400), &other_expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..31).all(|row| other_mask.value(row)));
+        assert!((35..400).all(|row| !other_mask.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        source.0.store(211, Ordering::SeqCst);
+        let second = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..211).all(|row| second.value(row)));
+        assert!((215..400).all(|row| !second.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        source.0.store(1, Ordering::SeqCst);
+        let third = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(third.value(0));
+        assert!((5..400).all(|row| !third.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+    });
 }
 
 #[test]

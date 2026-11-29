@@ -36,8 +36,6 @@ use parquet::file::metadata::ParquetMetaDataBuilder;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 #[allow(deprecated)]
 use parquet::file::page_index::index_reader::read_columns_indexes;
-#[allow(deprecated)]
-use parquet::file::page_index::index_reader::read_offset_indexes;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 #[allow(deprecated)]
 use parquet::format::OffsetIndex;
@@ -58,6 +56,7 @@ use vortex::array::builders::builder_with_capacity_in;
 use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::memory::MemorySessionExt;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::BitBufferView;
 use vortex::dtype::DType;
 use vortex::dtype::FieldMask;
 use vortex::dtype::PType;
@@ -87,28 +86,28 @@ use crate::cache::ChunkKey;
 use crate::cache::DecodeCache;
 use crate::cache::DecodeUnit;
 use crate::chunk_reader::SegmentChunkReader;
+use crate::column_page_locations_are_sound;
 use crate::layout::ChunkDecode;
 use crate::layout::PageExecutionData;
 use crate::layout::ParquetFieldLayout;
-use crate::offset_index_is_sound;
 use crate::pages;
 use crate::segments::SegmentTable;
 use crate::statistics::ParquetStats;
-use crate::statistics::can_prune;
+use crate::statistics::PreparedProof;
+use crate::statistics::PruningPredicate;
+use crate::statistics::ReaderProofs;
 use crate::statistics::page_index_statistics;
 
-/// A field decode with lazily loaded offset indexes attached to parquet-rs and retained in their
-/// wire form so the same metadata can drive page-granular I/O.
+mod indexes;
+#[cfg(test)]
+mod tests;
+
+/// Shared lazily loaded wire indexes. Native selection and pruning borrow the same locations;
+/// only the nested Arrow fallback constructs Arrow's file-shaped metadata representation.
 #[allow(deprecated)]
 struct IndexedDecode {
     inputs: ChunkDecode,
     indexes: Vec<(usize, OffsetIndex)>,
-    /// This row group's offset indexes, already converted to arrow-rs's metadata form.
-    ///
-    /// One row group's worth, not the file's: the nested fallback needs a `ParquetMetaData` carrying
-    /// an offset index, and keeping the converted row group lets that be assembled on demand without
-    /// retaining a clone of the whole footer. See [`augment_metadata`].
-    row_group_indexes: Vec<OffsetIndexMetaData>,
 }
 
 type SharedIndexedDecode =
@@ -122,7 +121,8 @@ type SharedIndexedDecode =
 /// each dynamic-expression revision.
 #[allow(deprecated)]
 struct PagePruningIndexes {
-    offset: OffsetIndexMetaData,
+    offset: Arc<IndexedDecode>,
+    leaf: usize,
     column: ColumnIndexMetaData,
 }
 
@@ -162,6 +162,7 @@ pub struct ParquetFieldReader {
     offset_indexes: Arc<OnceLock<SharedIndexedDecode>>,
     /// Dictionary values are tiny and immutable; native `DictReader` retains the same thing.
     dictionary_values: Arc<OnceLock<ArrayRef>>,
+    pruning_proofs: ReaderProofs,
 }
 
 impl ParquetFieldReader {
@@ -179,6 +180,14 @@ impl ParquetFieldReader {
                 layout.segment_ids().len()
             ));
         }
+        let offset_indexes = indexes::shared(
+            &session,
+            (
+                layout.data().ctx.file_id,
+                layout.data().row_group,
+                DecodeUnit::Column(layout.data().root_column),
+            ),
+        );
         Ok(Self {
             layout,
             name,
@@ -186,8 +195,9 @@ impl ParquetFieldReader {
             session,
             physical,
             page_pruning_indexes: Arc::new(OnceLock::new()),
-            offset_indexes: Arc::new(OnceLock::new()),
+            offset_indexes,
             dictionary_values: Arc::new(OnceLock::new()),
+            pruning_proofs: ReaderProofs::default(),
         })
     }
 
@@ -245,6 +255,14 @@ impl ParquetPageSetReader {
         session: VortexSession,
     ) -> VortexResult<Self> {
         vortex_ensure_page_range(&data)?;
+        let offset_indexes = indexes::shared(
+            &session,
+            (
+                data.ctx.file_id,
+                data.row_group,
+                DecodeUnit::Column(data.root_column),
+            ),
+        );
         Ok(Self {
             name,
             dtype,
@@ -253,7 +271,7 @@ impl ParquetPageSetReader {
             data,
             segment_source,
             session,
-            offset_indexes: Arc::new(OnceLock::new()),
+            offset_indexes,
             dictionary_values: Arc::new(OnceLock::new()),
         })
     }
@@ -373,69 +391,68 @@ struct CachedDecode {
 /// The selection is expressed over the whole row group, because that is the unit
 /// [`decode_arrow`] hands arrow-rs — so it opens by skipping everything before `row_range`.
 fn row_selection(row_range: &Range<usize>, mask: &Mask) -> RowSelection {
-    let mut selectors: Vec<RowSelector> = Vec::new();
-    if row_range.start > 0 {
+    let mut selectors = Vec::new();
+    let mut next = 0;
+    let ranges: &[(usize, usize)] = match mask.slices() {
+        vortex::mask::AllOr::All => &[(0, mask.len())],
+        vortex::mask::AllOr::None => &[],
+        vortex::mask::AllOr::Some(ranges) => ranges,
+    };
+    if row_range.start != 0 {
         selectors.push(RowSelector::skip(row_range.start));
     }
-
-    // Run-length encoded from the mask's bools: a selection is runs, not indices, and building it
-    // per-index would produce one selector per row.
-    let mut run = 0usize;
-    let mut selected = false;
-    for value in mask.iter() {
-        if value == selected {
-            run += 1;
-            continue;
+    for &(start, end) in ranges {
+        if next < start {
+            selectors.push(RowSelector::skip(start - next));
         }
-        if run > 0 {
-            selectors.push(if selected {
-                RowSelector::select(run)
-            } else {
-                RowSelector::skip(run)
-            });
-        }
-        selected = value;
-        run = 1;
+        selectors.push(RowSelector::select(end - start));
+        next = end;
     }
-    if run > 0 {
-        selectors.push(if selected {
-            RowSelector::select(run)
-        } else {
-            RowSelector::skip(run)
-        });
+    if next < mask.len() {
+        selectors.push(RowSelector::skip(mask.len() - next));
     }
-
     RowSelection::from(selectors)
 }
 
-/// Places a split-local mask back into the column chunk's row domain.
-///
-/// Sparse masks stay sparse: offsetting their cached indices avoids constructing and walking a full
-/// row-group bit buffer once per projected column.
-fn chunk_mask(row_range: &Range<usize>, mask: &Mask, chunk_len: usize) -> VortexResult<Mask> {
-    vortex_ensure!(
-        row_range.end >= row_range.start
-            && row_range.end - row_range.start == mask.len()
-            && row_range.end <= chunk_len,
-        "split-local mask does not fit its column chunk"
-    );
-    if row_range.start == 0 && row_range.end == chunk_len {
-        return Ok(mask.clone());
+/// Ordered overlap queries reuse existing intervals or inspect only the requested packed bits.
+struct LiveRows<'a> {
+    mask: &'a Mask,
+    ranges: Option<&'a [(usize, usize)]>,
+    next: usize,
+}
+impl<'a> LiveRows<'a> {
+    fn new(mask: &'a Mask) -> Self {
+        Self {
+            mask,
+            ranges: mask.values().and_then(|values| values.cached_slices()),
+            next: 0,
+        }
     }
-    Ok(match mask.indices() {
-        vortex::mask::AllOr::All => Mask::from_slices(
-            chunk_len,
-            (row_range.start != row_range.end)
-                .then_some((row_range.start, row_range.end))
-                .into_iter()
-                .collect(),
-        ),
-        vortex::mask::AllOr::None => Mask::new_false(chunk_len),
-        vortex::mask::AllOr::Some(indices) => Mask::from_indices(
-            chunk_len,
-            indices.iter().map(|index| row_range.start + index),
-        ),
-    })
+    fn overlaps(&mut self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        if let Some(ranges) = self.ranges {
+            while self.next < ranges.len() && ranges[self.next].1 <= start {
+                self.next += 1;
+            }
+            return self.next < ranges.len() && ranges[self.next].0 < end;
+        }
+        match self.mask.bit_buffer() {
+            vortex::mask::AllOr::All => true,
+            vortex::mask::AllOr::None => false,
+            vortex::mask::AllOr::Some(bits) => BitBufferView::from(bits)
+                .slice(start..end)
+                .chunks()
+                .iter_padded()
+                .any(|word| word != 0),
+        }
+    }
+}
+
+struct SelectionPlan {
+    indexed: Option<Arc<IndexedDecode>>,
+    pages: Option<SelectedPages>,
 }
 
 impl CachedDecode {
@@ -465,46 +482,46 @@ impl CachedDecode {
             && mask.density() <= self.inputs.options.selective_decode_threshold()
     }
 
-    /// Whether the current mask leaves at least one indexed data page completely unused.
-    ///
-    /// This decision is deliberately independent of row density.  A 95%-dense mask can still omit
-    /// an entire large page, and downloading that page only because the generic selective threshold
-    /// is 20% violates page-level late materialization.  The offset-index future is shared, so a
-    /// filter and its projected siblings pay this metadata read at most once.
-    async fn skips_indexed_page(
+    /// Plans once. Sparse masks may use a full-fetch selected decoder; dense masks
+    /// enter only when the immutable offset index proves whole-page byte savings.
+    async fn selection_plan(
         &self,
         row_range: &Range<usize>,
         mask: &Mask,
-    ) -> VortexResult<bool> {
-        // Sparse decoding can discover headers later; a dense-cost probe need not.
-        if self.inputs.offset_indexes.is_empty()
-            || (mask.all_true()
-                && row_range.start == 0
-                && u64::try_from(row_range.end)? == self.row_count)
+        sparse: bool,
+    ) -> VortexResult<Option<SelectionPlan>> {
+        if !sparse
+            && (self.inputs.offset_indexes.is_empty()
+                || (mask.all_true()
+                    && row_range.start == 0
+                    && u64::try_from(row_range.end)? == self.row_count))
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(indexed) = self.with_offset_indexes().await? else {
-            return Ok(false);
+        let indexed = self.with_offset_indexes().await?;
+        let pages = match &indexed {
+            Some(indexed) => selected_page_ranges(
+                &indexed.inputs,
+                &indexed.indexes,
+                row_range,
+                mask,
+                self.row_count,
+            )?,
+            None => None,
         };
-        let Some(selected) = selected_page_ranges(
-            &indexed.inputs,
-            &indexed.indexes,
-            row_range,
-            mask,
-            self.row_count,
-        )?
-        else {
-            return Ok(false);
-        };
-        let selected_bytes = selected
-            .ranges
-            .iter()
-            .try_fold(0u64, |total, range| {
-                total.checked_add(range.end - range.start)
+        if !sparse
+            && !pages.as_ref().is_some_and(|pages| {
+                pages
+                    .ranges
+                    .iter()
+                    .map(|range| range.end - range.start)
+                    .sum::<u64>()
+                    < self.inputs.byte_length
             })
-            .ok_or_else(|| vortex_err!("selected Parquet page bytes overflow u64"))?;
-        Ok(selected_bytes < indexed.inputs.byte_length)
+        {
+            return Ok(None);
+        }
+        Ok(Some(SelectionPlan { indexed, pages }))
     }
 
     /// Decodes **only** the rows `mask` selects, bypassing the cache.
@@ -517,22 +534,20 @@ impl CachedDecode {
     /// The returned array already holds exactly the selected rows, so the caller must **not** filter
     /// it again — that is the post-condition `projection_evaluation` owes its caller, satisfied by
     /// construction rather than afterwards.
+    #[allow(deprecated)]
     async fn decode_selected(
         &self,
         row_range: &Range<usize>,
         mask: &Mask,
+        plan: SelectionPlan,
     ) -> VortexResult<ArrayRef> {
-        let indexed = self.with_offset_indexes().await?;
+        let SelectionPlan {
+            indexed,
+            pages: selected,
+        } = plan;
         let rows = u64::try_from(mask.true_count())?;
         let mut used_page_decoder = false;
         let array = if let Some(indexed) = indexed {
-            let selected = selected_page_ranges(
-                &indexed.inputs,
-                &indexed.indexes,
-                row_range,
-                mask,
-                self.row_count,
-            )?;
             let selected_bytes = selected
                 .as_ref()
                 .map(|selection| {
@@ -543,18 +558,25 @@ impl CachedDecode {
                         .sum::<u64>()
                 })
                 .unwrap_or(indexed.inputs.byte_length);
-            if let Some(selected_pages) = selected.filter(|selection| !selection.ranges.is_empty())
+            let schema = indexed.inputs.metadata.file_metadata().schema_descr();
+            let direct_leaf =
+                pages::single_leaf_index(schema, indexed.inputs.root_column).filter(|leaf| {
+                    let descriptor = schema.column(*leaf);
+                    descriptor.max_rep_level() == 0
+                        && descriptor.max_def_level() <= 1
+                        && pages::direct_dtype(&self.dtype, descriptor.physical_type())
+                });
+            let use_ranges = direct_leaf.is_some()
+                || selected_bytes.saturating_mul(5) < indexed.inputs.byte_length.saturating_mul(4);
+            if let Some(selected_pages) =
+                selected.filter(|selection| !selection.ranges.is_empty() && use_ranges)
             {
                 let SelectedPages {
                     ranges,
-                    all_locations,
                     selected_locations,
                 } = selected_pages;
                 let reader = fetch_page_ranges(&indexed.inputs, ranges).await?;
-                let schema = indexed.inputs.metadata.file_metadata().schema_descr();
-                let direct = if let Some(leaf) =
-                    pages::single_leaf_index(schema, indexed.inputs.root_column)
-                {
+                let direct = if let Some(leaf) = direct_leaf {
                     pages::decode_selected_chunk(
                         reader.clone(),
                         indexed
@@ -565,7 +587,7 @@ impl CachedDecode {
                         &schema.column(leaf),
                         &self.dtype,
                         self.row_count,
-                        &all_locations,
+                        &indexed.indexes[0].1.page_locations,
                         selected_locations,
                         row_range,
                         mask,
@@ -580,14 +602,8 @@ impl CachedDecode {
                     indexed.inputs.metrics.record_page_decode();
                     used_page_decoder = true;
                     array
-                } else if selected_bytes.saturating_mul(5)
-                    < indexed.inputs.byte_length.saturating_mul(4)
-                {
-                    // Page requests trade extra bookkeeping and smaller coalescing opportunities
-                    // for bytes. For nested/Dremel fields, use page-index I/O whenever it removes
-                    // at least a fifth of the field. Flat supported fields never reach this policy:
-                    // preserving their native page/Dict representation is more important than the
-                    // I/O shape and the page decoder above handles both dense and sparse masks.
+                } else {
+                    // A native decline must not discard already-fetched ranges and fetch the whole chunk.
                     decode_arrow_reader(
                         &indexed.inputs,
                         &self.dtype,
@@ -596,37 +612,6 @@ impl CachedDecode {
                         Some(row_selection(row_range, mask)),
                         Some(indexed_arrow_metadata(indexed.as_ref())?),
                     )?
-                } else {
-                    let bytes = self
-                        .segment_source
-                        .request(self.segment_id)
-                        .await?
-                        .unwrap_host();
-                    let range = indexed.inputs.byte_offset
-                        ..indexed.inputs.byte_offset + indexed.inputs.byte_length;
-                    if let Some(array) = decode_full_page_selection(
-                        &indexed.inputs,
-                        &self.dtype,
-                        self.row_count,
-                        bytes.clone(),
-                        range.clone(),
-                        row_range,
-                        mask,
-                        Arc::clone(&self.dictionary_values),
-                    )? {
-                        indexed.inputs.metrics.record_page_decode();
-                        used_page_decoder = true;
-                        array
-                    } else {
-                        decode_arrow(
-                            &indexed.inputs,
-                            &self.dtype,
-                            rows,
-                            bytes,
-                            range,
-                            Some(row_selection(row_range, mask)),
-                        )?
-                    }
                 }
             } else {
                 let bytes = self
@@ -726,10 +711,11 @@ impl CachedDecode {
     async fn with_offset_indexes(&self) -> VortexResult<Option<Arc<IndexedDecode>>> {
         self.offset_indexes
             .get_or_init(|| {
-                let decode = self.clone();
+                let inputs = self.inputs.clone();
+                let row_count = self.row_count;
+                let segment_source = Arc::clone(&self.segment_source);
                 async move {
-                    decode
-                        .load_offset_indexes()
+                    Self::load_offset_indexes(&inputs, row_count, &segment_source)
                         .await
                         .map(|indexed| indexed.map(Arc::new))
                         .map_err(Arc::new)
@@ -744,32 +730,30 @@ impl CachedDecode {
 
     /// Performs the one lazy index read shared by all selective decodes of this field.
     #[allow(deprecated)]
-    async fn load_offset_indexes(&self) -> VortexResult<Option<IndexedDecode>> {
-        let schema = self.inputs.metadata.file_metadata().schema_descr();
+    async fn load_offset_indexes(
+        inputs: &ChunkDecode,
+        row_count: u64,
+        segment_source: &Arc<dyn SegmentSource>,
+    ) -> VortexResult<Option<IndexedDecode>> {
+        let schema = inputs.metadata.file_metadata().schema_descr();
         let leaves: Vec<usize> = (0..schema.num_columns())
-            .filter(|leaf| schema.get_column_root_idx(*leaf) == self.inputs.root_column)
+            .filter(|leaf| schema.get_column_root_idx(*leaf) == inputs.root_column)
             .collect();
-        let decoded_indexes = if self.inputs.offset_indexes.is_empty() && leaves.len() == 1 {
+        let decoded_indexes = if inputs.offset_indexes.is_empty() && leaves.len() == 1 {
             let leaf = leaves[0];
             let descriptor = schema.column(leaf);
             if descriptor.max_rep_level() != 0 {
                 return Ok(None);
             }
-            let column = self
-                .inputs
-                .metadata
-                .row_group(self.inputs.row_group)
-                .column(leaf);
-            let Some(index) = discover_header_index(&self.inputs, column, self.row_count).await?
-            else {
+            let column = inputs.metadata.row_group(inputs.row_group).column(leaf);
+            let Some(index) = discover_header_index(inputs, column, row_count).await? else {
                 return Ok(None);
             };
             vec![(leaf, index)]
         } else {
-            if leaves.len() != self.inputs.offset_indexes.len()
+            if leaves.len() != inputs.offset_indexes.len()
                 || leaves.iter().any(|leaf| {
-                    !self
-                        .inputs
+                    !inputs
                         .offset_indexes
                         .iter()
                         .any(|index| index.leaf == *leaf)
@@ -780,11 +764,10 @@ impl CachedDecode {
 
             // Construct every future before polling any of them, so sibling index reads enter the
             // I/O driver's coalescing window together.
-            let requested = self
-                .inputs
+            let requested = inputs
                 .offset_indexes
                 .iter()
-                .map(|index| (index, self.segment_source.request(index.id)))
+                .map(|index| (index, segment_source.request(index.id)))
                 .collect::<Vec<_>>();
             let mut decoded_indexes = Vec::with_capacity(requested.len());
             for (index, future) in requested {
@@ -797,80 +780,36 @@ impl CachedDecode {
                 .map_err(|error| {
                     vortex_err!(
                         "failed to decode row group {} column {} offset index {:?}: {error}",
-                        self.inputs.row_group,
+                        inputs.row_group,
                         index.leaf,
                         index.range
                     )
                 })?;
-                self.inputs.metrics.record_offset_index_decode();
+                inputs.metrics.record_offset_index_decode();
                 decoded_indexes.push((index.leaf, decoded));
             }
             decoded_indexes
         };
 
-        let mut row_group_indexes = (0..self
-            .inputs
-            .metadata
-            .row_group(self.inputs.row_group)
-            .num_columns())
-            .map(|_| OffsetIndexBuilder::new().build())
-            .collect::<Vec<_>>();
-        for (leaf, decoded) in &decoded_indexes {
-            let mut builder = OffsetIndexBuilder::new();
-            let page_count = decoded.page_locations.len();
-            for (page, location) in decoded.page_locations.iter().enumerate() {
-                let next_row = decoded
+        if decoded_indexes.iter().any(|(leaf, index)| {
+            !column_page_locations_are_sound(
+                &inputs.metadata,
+                inputs.row_group,
+                *leaf,
+                index
                     .page_locations
-                    .get(page + 1)
-                    .map_or(i64::try_from(self.row_count)?, |next| next.first_row_index);
-                let row_count =
-                    next_row
-                        .checked_sub(location.first_row_index)
-                        .ok_or_else(|| {
-                            vortex_err!("offset-index rows are not ordered for leaf {leaf}")
-                        })?;
-                builder.append_offset_and_size(location.offset, location.compressed_page_size);
-                builder.append_row_count(row_count);
-                builder.append_unencoded_byte_array_data_bytes(
-                    decoded
-                        .unencoded_byte_array_data_bytes
-                        .as_ref()
-                        .and_then(|values| values.get(page))
-                        .copied(),
-                );
-            }
-            if decoded
+                    .iter()
+                    .map(|p| (p.offset, p.compressed_page_size, p.first_row_index)),
+            ) || index
                 .unencoded_byte_array_data_bytes
                 .as_ref()
-                .is_some_and(|values| values.len() != page_count)
-            {
-                return Ok(None);
-            }
-            row_group_indexes[*leaf] = builder.build();
-        }
-
-        let mut indexes = self
-            .inputs
-            .metadata
-            .row_groups()
-            .iter()
-            .map(|row_group| {
-                (0..row_group.num_columns())
-                    .map(|_| OffsetIndexBuilder::new().build())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        indexes[self.inputs.row_group] = row_group_indexes.clone();
-        // Validate against the shared footer without cloning all row groups and column metadata.
-        // Only the nested Arrow fallback needs an augmented metadata object.
-        if !offset_index_is_sound(&self.inputs.metadata, &indexes) {
+                .is_some_and(|lengths| lengths.len() != index.page_locations.len())
+        }) {
             return Ok(None);
         }
         Ok(Some(IndexedDecode {
-            // The *original* `ChunkDecode`, so its `metadata` stays the one `Arc` every leaf shares.
-            inputs: self.inputs.clone(),
+            inputs: inputs.clone(),
             indexes: decoded_indexes,
-            row_group_indexes,
         }))
     }
 
@@ -915,7 +854,6 @@ impl CachedDecode {
 #[allow(deprecated)]
 struct SelectedPages {
     ranges: Vec<Range<u64>>,
-    all_locations: Vec<PageLocation>,
     selected_locations: Vec<PageLocation>,
 }
 
@@ -1032,7 +970,6 @@ fn selected_page_ranges(
 
     let row_group = inputs.metadata.row_group(inputs.row_group);
     let mut ranges = Vec::new();
-    let mut all_locations = Vec::new();
     let mut selected_locations = Vec::new();
     for (leaf, index) in indexes {
         let Some(column) = row_group.columns().get(*leaf) else {
@@ -1064,9 +1001,6 @@ fn selected_page_ranges(
         }
 
         let locations = &index.page_locations;
-        if indexes.len() == 1 {
-            all_locations = locations.clone();
-        }
         let Some(first) = locations.first() else {
             return Ok(None);
         };
@@ -1078,6 +1012,7 @@ fn selected_page_ranges(
             _ => return Ok(None),
         };
         let mut selected_leaf_page = false;
+        let mut live = LiveRows::new(mask);
         for (page, location) in locations.iter().enumerate() {
             let start_row = match u64::try_from(location.first_row_index) {
                 Ok(row) => row,
@@ -1101,7 +1036,7 @@ fn selected_page_ranges(
             }
             let local_start = usize::try_from(overlap_start)? - row_range.start;
             let local_end = usize::try_from(overlap_end)? - row_range.start;
-            if mask.slice(local_start..local_end).all_false() {
+            if !live.overlaps(local_start, local_end) {
                 continue;
             }
 
@@ -1148,7 +1083,6 @@ fn selected_page_ranges(
     }
     Ok(Some(SelectedPages {
         ranges: merged,
-        all_locations,
         selected_locations,
     }))
 }
@@ -1285,6 +1219,7 @@ impl RemoveFirst<ArrayRef> for Vec<ArrayRef> {
 }
 
 #[allow(deprecated)]
+#[expect(clippy::too_many_arguments)]
 fn page_pruning_mask(
     indexes: &PagePruningIndexes,
     dtype: &DType,
@@ -1292,11 +1227,20 @@ fn page_pruning_mask(
     row_range: &Range<u64>,
     expr: &BoundExpression,
     session: &VortexSession,
+    prepared: Arc<PreparedProof>,
+    mask: &Mask,
 ) -> VortexResult<Option<Mask>> {
-    let offset_index = &indexes.offset;
+    let Some((_, offset_index)) = indexes
+        .offset
+        .indexes
+        .iter()
+        .find(|(leaf, _)| *leaf == indexes.leaf)
+    else {
+        return Ok(None);
+    };
     let column_index = &indexes.column;
 
-    let page_locations = offset_index.page_locations();
+    let page_locations = &offset_index.page_locations;
     let page_count = page_locations.len();
     if page_count == 0
         || usize::try_from(column_index.num_pages()).ok() != Some(page_count)
@@ -1310,6 +1254,8 @@ fn page_pruning_mask(
 
     let len = usize::try_from(row_range.end - row_range.start)?;
     let mut pruned_ranges = Vec::new();
+    let mut predicate = PruningPredicate::shared(expr, session, prepared);
+    let mut live = LiveRows::new(mask);
     for page in 0..page_count {
         let start = page_locations[page].first_row_index;
         let end = page_locations
@@ -1322,6 +1268,16 @@ fn page_pruning_mask(
         }
         let start = u64::try_from(start)?;
         let end = u64::try_from(end)?;
+        let overlap_start = start.max(row_range.start);
+        let overlap_end = end.min(row_range.end);
+        if overlap_start >= overlap_end
+            || !live.overlaps(
+                usize::try_from(overlap_start - row_range.start)?,
+                usize::try_from(overlap_end - row_range.start)?,
+            )
+        {
+            continue;
+        }
         let page_rows = end - start;
         let null_count = match column_index.null_counts() {
             Some(counts) => match u64::try_from(counts[page]) {
@@ -1334,18 +1290,14 @@ fn page_pruning_mask(
         let Some(statistics) = page_index_statistics(column_index, page, null_count) else {
             return Ok(None);
         };
-        let prune = can_prune(
-            expr,
-            &ParquetStats {
-                dtype,
-                statistics: &statistics,
-                row_count: page_rows,
-                // Column indexes always use the type-defined order. Deprecated footer statistics
-                // are handled separately below.
-                min_max_safe: true,
-            },
-            session,
-        )?;
+        let prune = predicate.can_prune(&ParquetStats {
+            dtype,
+            statistics: &statistics,
+            row_count: page_rows,
+            // Column indexes always use the type-defined order. Deprecated footer statistics
+            // are handled separately below.
+            min_max_safe: true,
+        })?;
         if !prune {
             continue;
         }
@@ -1389,9 +1341,9 @@ fn page_pruning_mask(
 fn page_pruning_indexes(
     cache: &OnceLock<SharedPagePruningIndexes>,
     segment_source: Arc<dyn SegmentSource>,
-    offset_id: SegmentId,
+    decode: CachedDecode,
+    leaf: usize,
     column_id: SegmentId,
-    offset_range: Range<u64>,
     column_range: Range<u64>,
     column_metadata: ColumnChunkMetaData,
     file_len: u64,
@@ -1399,27 +1351,14 @@ fn page_pruning_indexes(
 ) -> SharedPagePruningIndexes {
     cache
         .get_or_init(move || {
-            let offset_bytes = segment_source.request(offset_id);
             let column_bytes = segment_source.request(column_id);
             async move {
-                let offset_bytes = offset_bytes.await.map_err(Arc::new)?.unwrap_host();
+                let Some(offset) = decode.with_offset_indexes().await.map_err(Arc::new)? else {
+                    return Ok(None);
+                };
                 let column_bytes = column_bytes.await.map_err(Arc::new)?.unwrap_host();
                 metrics.record_page_index_decode();
 
-                let offset = {
-                    let reader = SegmentChunkReader::new(offset_bytes, offset_range, file_len)
-                        .map_err(Arc::new)?;
-                    let mut indexes =
-                        read_offset_indexes(&reader, std::slice::from_ref(&column_metadata))
-                            .map_err(|error| {
-                                Arc::new(vortex_err!("failed to decode offset index: {error}"))
-                            })?
-                            .unwrap_or_default();
-                    if indexes.len() != 1 {
-                        return Ok(None);
-                    }
-                    indexes.swap_remove(0)
-                };
                 let column = {
                     let reader = SegmentChunkReader::new(column_bytes, column_range, file_len)
                         .map_err(Arc::new)?;
@@ -1434,7 +1373,11 @@ fn page_pruning_indexes(
                     }
                     indexes.swap_remove(0)
                 };
-                Ok(Some(Arc::new(PagePruningIndexes { offset, column })))
+                Ok(Some(Arc::new(PagePruningIndexes {
+                    offset,
+                    leaf,
+                    column,
+                })))
             }
             .boxed()
             .shared()
@@ -1570,10 +1513,11 @@ impl LayoutReader for ParquetPageSetReader {
             if full.peek().is_none()
                 && !decode.logical_is_decimal()
                 && !mask.all_true()
-                && (mask.density() < threshold
-                    || decode.skips_indexed_page(&row_range, &mask).await?)
+                && let Some(plan) = decode
+                    .selection_plan(&row_range, &mask, mask.density() < threshold)
+                    .await?
             {
-                let array = decode.decode_selected(&row_range, &mask).await?;
+                let array = decode.decode_selected(&row_range, &mask, plan).await?;
                 return evaluate_selected_filter(array, &expr, mask, &session);
             }
             let array = SharedArray::clone(&full).await?;
@@ -1607,10 +1551,11 @@ impl LayoutReader for ParquetPageSetReader {
             handle
                 .spawn(async move {
                     if full.peek().is_none()
-                        && (decode.worth_selecting(&mask)
-                            || decode.skips_indexed_page(&row_range, &mask).await?)
+                        && let Some(plan) = decode
+                            .selection_plan(&row_range, &mask, decode.worth_selecting(&mask))
+                            .await?
                     {
-                        let array = decode.decode_selected(&row_range, &mask).await?;
+                        let array = decode.decode_selected(&row_range, &mask, plan).await?;
                         return array.apply_bound(&expr);
                     }
 
@@ -1669,6 +1614,9 @@ impl LayoutReader for ParquetFieldReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        if mask.all_false() {
+            return Ok(MaskFuture::ready(mask));
+        }
         let data = self.layout.data();
         let schema = data.ctx.metadata.file_metadata().schema_descr();
         let Some(leaf) = pages::single_leaf_index(schema, data.root_column) else {
@@ -1698,6 +1646,7 @@ impl LayoutReader for ParquetFieldReader {
                 (statistics, min_max_safe)
             });
         let dynamic = DynamicExprUpdates::new(expr).is_some();
+        let prepared_proof = self.pruning_proofs.get(expr, &self.session);
         if !dynamic && let Some((statistics, min_max_safe)) = &footer_statistics {
             let stats = ParquetStats {
                 dtype: self.layout.dtype(),
@@ -1705,7 +1654,9 @@ impl LayoutReader for ParquetFieldReader {
                 row_count: self.layout.row_count(),
                 min_max_safe: *min_max_safe,
             };
-            if can_prune(expr, &stats, &self.session)? {
+            if PruningPredicate::shared(expr, &self.session, Arc::clone(&prepared_proof))
+                .can_prune(&stats)?
+            {
                 return Ok(MaskFuture::ready(Mask::new_false(mask.len())));
             }
         }
@@ -1739,6 +1690,7 @@ impl LayoutReader for ParquetFieldReader {
         let session = self.session.clone();
         let metrics = Arc::clone(&data.ctx.metrics);
         let page_pruning_cache = Arc::clone(&self.page_pruning_indexes);
+        let decode = self.cached_decode();
         let segment_source = Arc::clone(&self.segment_source);
         let column_metadata = data
             .ctx
@@ -1754,16 +1706,13 @@ impl LayoutReader for ParquetFieldReader {
             // statistics first refusal before any page-index request is registered.
             if dynamic
                 && let Some((statistics, min_max_safe)) = &footer_statistics
-                && can_prune(
-                    &expr,
-                    &ParquetStats {
+                && PruningPredicate::shared(&expr, &session, Arc::clone(&prepared_proof))
+                    .can_prune(&ParquetStats {
                         dtype: &dtype,
                         statistics,
                         row_count,
                         min_max_safe: *min_max_safe,
-                    },
-                    &session,
-                )?
+                    })?
             {
                 return Ok(Mask::new_false(mask.len()));
             }
@@ -1780,13 +1729,13 @@ impl LayoutReader for ParquetFieldReader {
                 }
             }
 
-            if let Some((offset_id, column_id, offset_range, column_range)) = page_index_inputs {
+            if let Some((_offset_id, column_id, _offset_range, column_range)) = page_index_inputs {
                 let indexes = page_pruning_indexes(
                     &page_pruning_cache,
                     segment_source,
-                    offset_id,
+                    decode,
+                    leaf,
                     column_id,
-                    offset_range,
                     column_range,
                     column_metadata,
                     file_len,
@@ -1794,8 +1743,16 @@ impl LayoutReader for ParquetFieldReader {
                 )
                 .await?;
                 if let Some(indexes) = indexes
-                    && let Some(page_mask) =
-                        page_pruning_mask(&indexes, &dtype, row_count, &row_range, &expr, &session)?
+                    && let Some(page_mask) = page_pruning_mask(
+                        &indexes,
+                        &dtype,
+                        row_count,
+                        &row_range,
+                        &expr,
+                        &session,
+                        prepared_proof,
+                        &mask,
+                    )?
                 {
                     return Ok(mask.bitand(&page_mask));
                 }
@@ -1821,8 +1778,8 @@ impl LayoutReader for ParquetFieldReader {
         let full = decode.clone().get(None);
 
         Ok(MaskFuture::new(mask.len(), async move {
-            // The request above is registered early for prefetch, but CPU decoding waits for prior
-            // conjuncts and any revised dynamic pruning mask. A newly empty mask does no decode.
+            // Capturing the shared future above is metadata-only. Payload requests and CPU work
+            // wait for prior conjuncts and the revised dynamic pruning mask.
             let mask = mask.await?;
             if mask.all_false() {
                 return Ok(mask);
@@ -1830,10 +1787,11 @@ impl LayoutReader for ParquetFieldReader {
             if full.peek().is_none()
                 && !decode.logical_is_decimal()
                 && !mask.all_true()
-                && (mask.density() < threshold
-                    || decode.skips_indexed_page(&row_range, &mask).await?)
+                && let Some(plan) = decode
+                    .selection_plan(&row_range, &mask, mask.density() < threshold)
+                    .await?
             {
-                let array = decode.decode_selected(&row_range, &mask).await?;
+                let array = decode.decode_selected(&row_range, &mask, plan).await?;
                 return evaluate_selected_filter(array, &expr, mask, &session);
             }
             let array = SharedArray::clone(&full).await?;
@@ -1886,10 +1844,11 @@ impl LayoutReader for ParquetFieldReader {
                     // columns resolve I/O and decode concurrently while preserving the row group as
                     // the only row-splitting unit.
                     if full.peek().is_none()
-                        && (decode.worth_selecting(&mask)
-                            || decode.skips_indexed_page(&row_range, &mask).await?)
+                        && let Some(plan) = decode
+                            .selection_plan(&row_range, &mask, decode.worth_selecting(&mask))
+                            .await?
                     {
-                        let array = decode.decode_selected(&row_range, &mask).await?;
+                        let array = decode.decode_selected(&row_range, &mask, plan).await?;
                         return array.apply_bound(&expr);
                     }
 
@@ -1897,11 +1856,11 @@ impl LayoutReader for ParquetFieldReader {
 
                     // Post-condition: filter before projecting. The projection may only be valid on
                     // the rows that survive the filter, as in `CAST(a, u8) WHERE a < 256`.
-                    if !mask.all_true() {
-                        let mask = chunk_mask(&row_range, &mask, array.len())?;
-                        array = pages::filter_page_chunks(array, mask)?;
-                    } else if row_range.start > 0 || row_range.end < array.len() {
+                    if row_range.start > 0 || row_range.end < array.len() {
                         array = array.slice(row_range)?;
+                    }
+                    if !mask.all_true() {
+                        array = pages::filter_page_chunks(array, mask)?;
                     }
 
                     array.apply_bound(&expr)
@@ -1970,6 +1929,7 @@ fn empty_offset_indexes(metadata: &ParquetMetaData) -> Vec<Vec<OffsetIndexMetaDa
 /// Arrow reader metadata carrying `indexes`, for the nested fallback, built transiently.
 ///
 /// See [`augment_metadata`] for why this is not cached.
+#[allow(deprecated)]
 fn indexed_arrow_metadata(indexed: &IndexedDecode) -> VortexResult<ArrowReaderMetadata> {
     let inputs = &indexed.inputs;
     let mut matrix = empty_offset_indexes(&inputs.metadata);
@@ -1979,7 +1939,25 @@ fn indexed_arrow_metadata(indexed: &IndexedDecode) -> VortexResult<ArrowReaderMe
             inputs.row_group
         )
     })?;
-    slot.clone_from(&indexed.row_group_indexes);
+    for (leaf, index) in &indexed.indexes {
+        let mut builder = OffsetIndexBuilder::new();
+        for (page, location) in index.page_locations.iter().enumerate() {
+            let end = index.page_locations.get(page + 1).map_or_else(
+                || inputs.metadata.row_group(inputs.row_group).num_rows(),
+                |p| p.first_row_index,
+            );
+            builder.append_offset_and_size(location.offset, location.compressed_page_size);
+            builder.append_row_count(end - location.first_row_index);
+            builder.append_unencoded_byte_array_data_bytes(
+                index
+                    .unencoded_byte_array_data_bytes
+                    .as_ref()
+                    .and_then(|bytes| bytes.get(page))
+                    .copied(),
+            );
+        }
+        slot[*leaf] = builder.build();
+    }
     ArrowReaderMetadata::try_new(
         Arc::new(augment_metadata(inputs, matrix)),
         ArrowReaderOptions::default().with_schema(Arc::clone(inputs.arrow_metadata.schema())),

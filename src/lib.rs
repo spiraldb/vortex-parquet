@@ -87,6 +87,7 @@ use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::FooterTail;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::ParquetMetaDataReader;
+#[cfg(test)]
 use parquet::file::metadata::ParquetOffsetIndex;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::DType;
@@ -895,81 +896,75 @@ async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
 /// wrong values. Anything inconsistent with the column chunk it describes disqualifies the whole
 /// index, because a reader that trusts it for one column and not another is harder to reason about
 /// than one that does not trust it at all.
+#[cfg(test)]
 pub(crate) fn offset_index_is_sound(
     metadata: &ParquetMetaData,
     offset_index: &ParquetOffsetIndex,
 ) -> bool {
-    if offset_index.len() != metadata.num_row_groups() {
-        return false;
-    }
+    offset_index.len() == metadata.num_row_groups()
+        && offset_index.iter().enumerate().all(|(rg_idx, columns)| {
+            let rg = metadata.row_group(rg_idx);
+            columns.len() == rg.num_columns()
+                && columns.iter().enumerate().all(|(leaf, index)| {
+                    column_page_locations_are_sound(
+                        metadata,
+                        rg_idx,
+                        leaf,
+                        index
+                            .page_locations
+                            .iter()
+                            .map(|p| (p.offset, p.compressed_page_size, p.first_row_index)),
+                    )
+                })
+        })
+}
 
-    for (rg_idx, columns) in offset_index.iter().enumerate() {
-        let rg = metadata.row_group(rg_idx);
-        if columns.len() != rg.num_columns() {
-            return false;
-        }
-        let Ok(rows) = u64::try_from(rg.num_rows()) else {
+/// Validates only the supplied column, without manufacturing unrelated file-shaped indexes.
+/// The iterator admits both Parquet's wire and native page-location representations.
+pub(crate) fn column_page_locations_are_sound(
+    metadata: &ParquetMetaData,
+    rg_idx: usize,
+    leaf: usize,
+    locations: impl IntoIterator<Item = (i64, i32, i64)>,
+) -> bool {
+    let rg = metadata.row_group(rg_idx);
+    let Ok(rows) = u64::try_from(rg.num_rows()) else {
+        return false;
+    };
+    let Ok((chunk_start, chunk_len)) = checked_byte_range(rg.column(leaf), rg_idx, leaf) else {
+        return false;
+    };
+    let Some(chunk_end) = chunk_start.checked_add(chunk_len) else {
+        return false;
+    };
+    let mut previous = None;
+    for (offset, length, first_row) in locations {
+        let (Ok(offset), Ok(length), Ok(first_row)) = (
+            u64::try_from(offset),
+            u64::try_from(length),
+            u64::try_from(first_row),
+        ) else {
             return false;
         };
-
-        for (leaf, index) in columns.iter().enumerate() {
-            let locations = &index.page_locations;
-            if locations.is_empty() {
-                // A column with no page locations is not malformed; it simply cannot be page-addressed.
-                continue;
-            }
-            let column = rg.column(leaf);
-            // `byte_range` panics on negative offsets; this validator's whole job is to survive a
-            // hostile footer, so it must not be the thing that crashes on one.
-            let Ok((chunk_start, chunk_len)) = checked_byte_range(column, rg_idx, leaf) else {
-                return false;
-            };
-            let chunk_end = chunk_start.saturating_add(chunk_len);
-
-            let mut previous: Option<(u64, u64)> = None;
-            for location in locations {
-                let (Ok(offset), Ok(first_row)) = (
-                    u64::try_from(location.offset),
-                    u64::try_from(location.first_row_index),
-                ) else {
-                    return false;
-                };
-                if location.compressed_page_size <= 0 {
-                    return false;
-                }
-                let Ok(page_len) = u64::try_from(location.compressed_page_size) else {
-                    return false;
-                };
-                let Some(page_end) = offset.checked_add(page_len) else {
-                    return false;
-                };
-                // Inside the chunk it claims to belong to, and leaving room for at least one byte.
-                if offset < chunk_start
-                    || offset >= chunk_end
-                    || page_end > chunk_end
-                    || first_row >= rows
-                {
-                    return false;
-                }
-                // Strictly increasing offsets and rows, AND no overlap: `previous` carries the last
-                // page's END, not its start. Comparing starts alone accepts a page that begins after
-                // its predecessor and still runs into it, which makes the row-to-page mapping
-                // ambiguous — two pages claiming the same bytes, so a row lookup has two answers.
-                if let Some((last_end, last_row)) = previous
-                    && (offset < last_end || first_row <= last_row)
-                {
-                    return false;
-                }
-                previous = Some((page_end, first_row));
-            }
-
-            // The first data page must start the row group. A nonzero first row means the index does
-            // not describe this chunk from its beginning, and every row-to-page mapping derived from
-            // it would be shifted.
-            if u64::try_from(locations[0].first_row_index).is_ok_and(|first| first != 0) {
-                return false;
-            }
+        let Some(page_end) = offset.checked_add(length) else {
+            return false;
+        };
+        if length == 0
+            || offset < chunk_start
+            || offset >= chunk_end
+            || page_end > chunk_end
+            || first_row >= rows
+        {
+            return false;
         }
+        if let Some((last_end, last_row)) = previous {
+            if offset < last_end || first_row <= last_row {
+                return false;
+            }
+        } else if first_row != 0 {
+            return false;
+        }
+        previous = Some((page_end, first_row));
     }
     true
 }
