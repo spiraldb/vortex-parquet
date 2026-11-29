@@ -664,6 +664,14 @@ struct TakePositions {
     fill_rows: Vec<usize>,
 }
 
+// The selected logical interval is recoverable from the existing logical ends and current view.
+// Repeated spans need only their output count; avoid retaining a Range in every plan entry.
+#[derive(Clone, Copy)]
+struct SelectedRun {
+    index: usize,
+    count: usize,
+}
+
 struct Reader<'a> {
     source: &'a Source,
     cached: (usize, usize),
@@ -1082,7 +1090,7 @@ impl CodeState {
         let end_width = if u32::try_from(len).is_ok() { 4 } else { 8 };
         let budget = len.saturating_mul(dtype.as_ptype().byte_width());
         for (run_index, (run, &end)) in index.runs.iter().zip(logical_ends).enumerate() {
-            if let Some((range, count)) = self.run_selection(start..end, ranks.as_mut()) {
+            if let Some((_, count)) = self.run_selection(start..end, ranks.as_mut()) {
                 entries = entries.saturating_add(if matches!(run, Run::Repeated { .. }) {
                     1
                 } else {
@@ -1091,7 +1099,7 @@ impl CodeState {
                 if entries.saturating_mul(end_width + dtype.as_ptype().byte_width()) >= budget {
                     return Ok(None);
                 }
-                plan.push((run_index, range, count));
+                plan.push(SelectedRun { index: run_index, count });
             }
             start = end;
         }
@@ -1101,10 +1109,10 @@ impl CodeState {
             return Ok(None);
         }
         if end_width == 4 {
-            self.build_logical_runs::<u32>(index, &plan, entries, len, dtype)
+            self.build_logical_runs::<u32>(index, logical_ends, &plan, entries, len, dtype)
                 .map(Some)
         } else {
-            self.build_logical_runs::<u64>(index, &plan, entries, len, dtype)
+            self.build_logical_runs::<u64>(index, logical_ends, &plan, entries, len, dtype)
                 .map(Some)
         }
     }
@@ -1113,7 +1121,8 @@ impl CodeState {
     fn build_logical_runs<E>(
         &self,
         index: &Index,
-        plan: &[(usize, Range<usize>, usize)],
+        logical_ends: &[usize],
+        plan: &[SelectedRun],
         capacity: usize,
         len: usize,
         dtype: &DType,
@@ -1125,8 +1134,8 @@ impl CodeState {
             let mut ends = Vec::<E>::with_capacity(capacity);
             let mut values = Vec::<P>::with_capacity(capacity);
             let mut output = 0usize;
-            for (run_index, range, count) in plan {
-                match &index.runs[*run_index] {
+            for &SelectedRun { index: run_index, count } in plan {
+                match &index.runs[run_index] {
                     Run::Repeated { value, .. } => {
                         output += count;
                         ends.push(
@@ -1137,9 +1146,15 @@ impl CodeState {
                         values.push(*value as P);
                     }
                     Run::Packed { .. } => {
+                        let current = match &self.rows {
+                            Rows::Range(range) | Rows::Mask { range, .. } => range,
+                            Rows::Indices(_) => unreachable!(),
+                        };
+                        let start = if run_index == 0 { 0 } else { logical_ends[run_index - 1] };
+                        let range = start.max(current.start)..logical_ends[run_index].min(current.end);
                         let mut view = self.clone();
                         view.rows = match &self.rows {
-                            Rows::Range(_) => Rows::Range(range.clone()),
+                            Rows::Range(_) => Rows::Range(range),
                             Rows::Mask {
                                 range: source,
                                 mask,
@@ -2928,6 +2943,65 @@ mod tests {
             true,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn compact_logical_plan_reconstructs_clipped_mixed_ranges_and_masks() {
+        let session = session();
+        let mut bytes = vec![0x80, 0x01, 1, 9]; // 64 repeated codes, then 32 packed codes.
+        bytes.extend_from_slice(&[0xe4; 8]);
+        bytes.extend_from_slice(&[0x80, 0x08, 2, 9]); // 512 repeated codes, then 32 packed codes.
+        bytes.extend_from_slice(&[0x1b; 8]);
+        bytes.extend_from_slice(&[0x80, 0x01, 1]);
+        let expected_codes = (0..64).map(|_| 1usize)
+            .chain((0..32).map(|i| i % 4))
+            .chain((0..512).map(|_| 2))
+            .chain((0..32).map(|i| 3 - i % 4))
+            .chain((0..64).map(|_| 1))
+            .collect::<Vec<_>>();
+        let null_rows = [1, 66, 68, 99, 164, 590, 617, 625, 690];
+        let valid = (0..713).map(|row| !null_rows.contains(&row)).collect::<Vec<_>>();
+        let mut rank = 0;
+        let original = valid.iter().map(|&present| {
+            present.then(|| {
+                let value = expected_codes[rank];
+                rank += 1;
+                value
+            })
+        }).collect::<Vec<_>>();
+        assert_eq!(rank, expected_codes.len());
+        let table = [Some(false), Some(true), None, Some(false)];
+        for masked in [false, true] {
+            for filled in [false, true] {
+                let input = codes(Bytes::from(bytes.clone()), 2, 713, 4, Some(valid.clone()), true).unwrap();
+                let source = Arc::clone(&input.as_::<HybridCodes>().data().source);
+                // Both ends clip packed spans, and the middle includes a long RLE span plus NULL holes.
+                let mut selected = input.slice(70..630).unwrap();
+                let positions = (70..630).filter(|row| !masked || (row - 70) % 5 != 2).collect::<Vec<_>>();
+                if masked {
+                    selected = selected.filter(Mask::from_indices(560, positions.iter().map(|row| row - 70))).unwrap();
+                }
+                if filled {
+                    selected = selected.fill_null(3u8).unwrap();
+                }
+                let selected = selected.execute_until::<HybridCodes>(&mut session.create_execution_ctx()).unwrap();
+                let dictionary = DictArray::try_new(selected, BoolArray::from_iter(table).into_array()).unwrap().into_array();
+                let lazy = map_code_runs(dictionary.as_::<Dict>().codes(), &dictionary, 0, &mut session.create_execution_ctx()).unwrap().unwrap();
+                assert!(lazy.depth_first_traversal().any(|a| a.is::<RunEnd>()));
+                let actual = lazy.execute::<BoolArray>(&mut session.create_execution_ctx()).unwrap();
+                assert_eq!(actual.dtype(), &DType::Bool(Nullability::Nullable));
+                let actual_valid = actual.validity().unwrap().execute_mask(positions.len(), &mut session.create_execution_ctx()).unwrap();
+                let bits = actual.to_bit_buffer();
+                for (output, row) in positions.into_iter().enumerate() {
+                    let expected = original[row].map_or_else(|| filled.then_some(false), |code| table[code]);
+                    assert_eq!(actual_valid.value(output), expected.is_some());
+                    if let Some(value) = expected {
+                        assert_eq!(bits.value(output), value);
+                    }
+                }
+                assert_eq!(source.canonical_rows.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 
     #[test]
