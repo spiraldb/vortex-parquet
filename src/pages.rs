@@ -18,6 +18,7 @@ mod dictionary_decoder;
 mod dictionary_set;
 mod hybrid_array;
 mod hybrid_codes;
+mod levels;
 #[cfg(test)]
 mod memory_tests;
 mod page_validity;
@@ -3863,6 +3864,13 @@ fn decode_levels(
     max_level: i16,
     encoding: Encoding,
 ) -> VortexResult<BitBuffer> {
+    if max_level == 1
+        && let Some(bits) = levels::one_bit(&data, count, encoding)
+    {
+        #[cfg(test)]
+        levels::record_fast_output(count);
+        return Ok(bits);
+    }
     let width = num_required_bits(u64::try_from(max_level)?);
     let mut rle = RleDecoder::new(width);
     let mut packed = BitReader::new(data.clone());
