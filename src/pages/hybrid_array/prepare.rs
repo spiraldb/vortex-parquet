@@ -484,6 +484,7 @@ impl OperationsVTable<PrepareBoolDict> for PrepareBoolDict {
 
 #[cfg(test)]
 mod tests {
+    use vortex::scalar_fn::builtin::operators::CompareMode;
     use vortex::VortexSessionDefault;
     use vortex::array::ExecutionStep;
     use vortex::array::VortexSessionExecute;
@@ -542,7 +543,11 @@ mod tests {
             .into_array()
             .cast(DType::Primitive(PType::I8, Nullability::NonNullable))
             .unwrap()
-            .compare(ConstantArray::new(0i8, 1).into_array(), CompareOperator::Gt)
+            .compare(
+                ConstantArray::new(0i8, 1).into_array(),
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert!(table.clone().execute::<BoolArray>(&mut ctx).is_err());
         let dict = DictArray::try_new(codes, table).unwrap().into_array();

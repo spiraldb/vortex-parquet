@@ -438,3 +438,31 @@ fn page_overlap_reads_offset_bits_without_materializing_all_intervals() {
     assert!(LiveRows::new(&Mask::new_true(130)).overlaps(65, 130));
     assert!(!LiveRows::new(&Mask::new_false(130)).overlaps(65, 130));
 }
+
+#[test]
+fn bloom_equality_respects_float_comparison_modes() {
+    use vortex::expr::compare_with_mode;
+    use vortex::scalar_fn::builtin::operators::CompareMode;
+    use vortex::scalar_fn::builtin::operators::FloatOrder;
+
+    let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+    for (mode, value, eligible) in [
+        (CompareMode::TOTAL_ORDER, 0.0, true),
+        (CompareMode::new(FloatOrder::Ieee754), 0.0, false),
+        (CompareMode::new(FloatOrder::Ieee754), -0.0, false),
+        (CompareMode::new(FloatOrder::Canonical), f64::NAN, false),
+        (CompareMode::new(FloatOrder::Canonical), 1.5, true),
+    ] {
+        for commuted in [false, true] {
+            let (lhs, rhs) = if commuted {
+                (lit(value), root())
+            } else {
+                (root(), lit(value))
+            };
+            let expr = compare_with_mode(CompareOperator::Eq, mode, lhs, rhs)
+                .bind(&dtype)
+                .unwrap();
+            assert_eq!(equality_literal(&expr).is_some(), eligible);
+        }
+    }
+}

@@ -1222,7 +1222,10 @@ fn dictionary_pages_reduce_lazily_to_native_dict_for_property_driven_pushdown() 
                             &list_contains_opts(
                                 lit(set),
                                 root(),
-                                ListContainsOptions { sql_null_semantics },
+                                ListContainsOptions {
+                                    sql_null_semantics,
+                                    ..Default::default()
+                                },
                             )
                             .bind(needles.dtype())
                             .unwrap(),

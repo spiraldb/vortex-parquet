@@ -20,8 +20,8 @@ resolver = "2"
 # Arrow 58 remains at the Parquet decoder boundary; Arrow 60 matches Vortex and DataFusion 56.
 # src/arrow_bridge.rs transfers the nested fallback through the stable Arrow C Data Interface.
 [workspace.dependencies]
-vortex-datafusion = { git = "https://github.com/vortex-data/vortex.git", rev = "253e4426ef3f3caaa4952d56af624087168a768a", default-features = false }
-vortex = { git = "https://github.com/vortex-data/vortex.git", rev = "253e4426ef3f3caaa4952d56af624087168a768a", default-features = false }
+vortex-datafusion = { git = "https://github.com/vortex-data/vortex.git", rev = "bc7deb470d114745f6b4989ef06a230dc371c370", default-features = false }
+vortex = { git = "https://github.com/vortex-data/vortex.git", rev = "bc7deb470d114745f6b4989ef06a230dc371c370", default-features = false }
 
 [dependencies]
 # Vortex uses Arrow 60; the Parquet 58 experimental page API remains pinned.

@@ -248,6 +248,7 @@ mod tests {
             needles.clone(),
             ListContainsOptions {
                 sql_null_semantics: true,
+                ..Default::default()
             },
         )
         .unwrap()

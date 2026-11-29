@@ -290,7 +290,7 @@ fn direct_comparison_prunes(
     {
         return None;
     }
-    let operator = *expr.as_opt::<Compare>()?;
+    let operator = expr.as_opt::<Compare>()?.operator();
     let (operator, value) = if input.matches(expr.child(0)) {
         (operator, expr.child(1).as_opt::<Literal>()?)
     } else if input.matches(expr.child(1)) {

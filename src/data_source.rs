@@ -128,7 +128,7 @@ impl ParquetDataSource {
         expression: &Expression,
         statistics: &mut HashMap<FieldName, StatsSet>,
     ) -> VortexResult<bool> {
-        let Some(operator) = expression.as_opt::<Compare>().copied() else {
+        let Some(operator) = expression.as_opt::<Compare>().map(|options| options.operator()) else {
             return Ok(false);
         };
         let (column, value, operator) = if let Some(value) = expression.child(1).as_opt::<Literal>()
