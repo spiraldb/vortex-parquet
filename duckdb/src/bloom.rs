@@ -34,7 +34,7 @@ use vortex::scalar_fn::ExecutionArgs;
 use vortex::scalar_fn::ScalarFnId;
 use vortex::scalar_fn::ScalarFnVTable;
 use vortex::scalar_fn::ScalarFnVTableExt;
-use vortex::scalar_fn::fns::fill_null::FillNull;
+use vortex::scalar_fn::builtin::fill_null::FillNull;
 use vortex::session::registry::CachedId;
 use vortex::utils::aliases::hash_map::HashMap;
 

@@ -148,7 +148,7 @@ fn direct_comparison_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) ->
     {
         return None;
     }
-    let operator = *expr.as_opt::<Compare>()?;
+    let operator = expr.as_opt::<Compare>()?.operator();
     let (operator, value) = if expr.child(0).is_root() {
         (operator, expr.child(1).as_opt::<Literal>()?)
     } else if expr.child(1).is_root() {

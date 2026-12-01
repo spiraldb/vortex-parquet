@@ -78,6 +78,7 @@ use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
 use vortex::expr::byte_length;
+use vortex::expr::compare_with_mode;
 use vortex::expr::dynamic;
 use vortex::expr::eq;
 use vortex::expr::get_item;
@@ -103,7 +104,9 @@ use vortex::scalar::Scalar;
 use vortex::scalar_fn::ScalarFnVTable;
 use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::scalar_fn::builtin::cast::CastExecuteAdaptor;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex::scan::ScanRequest;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -975,6 +978,52 @@ fn bloom_filter_prunes_an_absent_value_inside_footer_bounds() {
 }
 
 #[test]
+fn bloom_filter_respects_float_equality_mode() {
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Float64Array::from(vec![-0.0, 1.0])) as ArrowArrayRef,
+        )])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .set_offset_index_disabled(true)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let bytes = write_parquet_with_properties(&batch, properties);
+        let size = bytes.len() as u64;
+        let format = ParquetFormat::new();
+        let reader = format
+            .open(FileHandle::new(
+                Arc::new(RecordingReadAt {
+                    data: bytes,
+                    reads: Arc::new(Mutex::new(Vec::new())),
+                }),
+                size,
+                session.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let result = scan(
+            &session,
+            reader,
+            Some(compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::new(FloatOrder::ZerosEqual),
+                get_item("value", root()),
+                lit(0.0f64),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(format.metrics().bloom_filter_decodes(), 0);
+    })
+}
+
+#[test]
 fn dictionary_pages_reduce_lazily_to_native_dict_for_property_driven_pushdown() {
     block_on(|handle| async move {
         let session = VortexSession::default().with_handle(handle);
@@ -1053,7 +1102,10 @@ fn dictionary_pages_reduce_lazily_to_native_dict_for_property_driven_pushdown() 
                             &list_contains_opts(
                                 lit(set),
                                 root(),
-                                ListContainsOptions { sql_null_semantics },
+                                ListContainsOptions {
+                                    sql_null_semantics,
+                                    ..ListContainsOptions::default()
+                                },
                             )
                             .bind(needles.dtype())
                             .unwrap(),

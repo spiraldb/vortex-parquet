@@ -27,7 +27,7 @@ use vortex::expr::root;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue;
-use vortex::scalar_fn::fns::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::BindData;
 use crate::Result;
