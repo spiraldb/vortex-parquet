@@ -1923,6 +1923,141 @@ fn dynamic_filters_refine_footer_and_page_pruning_without_reloading_indexes() {
 }
 
 #[test]
+fn row_groups_share_one_dynamic_proof_and_bind_fresh_page_statistics() {
+    use std::fmt::Display;
+    use std::fmt::Formatter;
+    use std::sync::atomic::AtomicUsize;
+
+    use vortex::expr::BoundExpression;
+    use vortex::expr::dynamic_expression;
+    use vortex::expr::is_null;
+    use vortex::expr::lt;
+    use vortex::expr::stats::StatsSessionExt;
+    use vortex::expr::stats::rewrite::StatsRewriteRule;
+    use vortex::functions::dynamic_expression::DynamicExpression;
+    use vortex::functions::dynamic_expression::DynamicExpressionSource;
+    use vortex::functions::dynamic_expression::input_field_name;
+    use vortex::scalar_fn::ScalarFnId;
+
+    #[derive(Debug)]
+    struct Source(AtomicI64);
+    impl Display for Source {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test-threshold")
+        }
+    }
+    impl DynamicExpressionSource for Source {
+        fn generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst).unsigned_abs()
+        }
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            let input = get_item(input_field_name(0), root());
+            or(
+                lt(input.clone(), lit(self.0.load(Ordering::SeqCst))),
+                is_null(input),
+            )
+            .bind(scope)
+        }
+    }
+    #[derive(Debug)]
+    struct CountProofs(Arc<AtomicUsize>);
+    impl StatsRewriteRule for CountProofs {
+        fn scalar_fn_id(&self) -> ScalarFnId {
+            DynamicExpression.id()
+        }
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+        fn falsify(
+            &self,
+            _expr: &BoundExpression,
+            _session: &VortexSession,
+        ) -> VortexResult<Option<BoundExpression>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None) // The real builtin constructs the proof after this observer declines.
+        }
+    }
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        let constructions = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountProofs(Arc::clone(&constructions)));
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(25))
+            .set_data_page_row_count_limit(5)
+            .set_write_batch_size(5)
+            .set_dictionary_enabled(false)
+            .build();
+        let bytes = write_parquet_with_properties(&flat_table_n(400), properties);
+        let reader = ParquetFormat::new()
+            .open(FileHandle::new(
+                Arc::new(bytes.clone()),
+                bytes.len() as u64,
+                session.clone(),
+            ))
+            .await
+            .unwrap();
+        let source = Arc::new(Source(AtomicI64::new(31)));
+        let expr = dynamic_expression(
+            Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+            [get_item("id", root())],
+        )
+        .bind(reader.dtype())
+        .unwrap();
+        let first = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..31).all(|row| first.value(row)));
+        assert!((35..400).all(|row| !first.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        // A second independently opened file binds a fresh tree with the same types and source.
+        let other = ParquetFormat::new()
+            .open(FileHandle::new(
+                Arc::new(bytes.clone()),
+                bytes.len() as u64,
+                session.clone(),
+            ))
+            .await
+            .unwrap();
+        let other_expr = dynamic_expression(
+            Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+            [get_item("id", root())],
+        )
+        .bind(other.dtype())
+        .unwrap();
+        let other_mask = other
+            .pruning_evaluation(&(0..400), &other_expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..31).all(|row| other_mask.value(row)));
+        assert!((35..400).all(|row| !other_mask.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        source.0.store(211, Ordering::SeqCst);
+        let second = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!((0..211).all(|row| second.value(row)));
+        assert!((215..400).all(|row| !second.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+        source.0.store(1, Ordering::SeqCst);
+        let third = reader
+            .pruning_evaluation(&(0..400), &expr, Mask::new_true(400))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(third.value(0));
+        assert!((5..400).all(|row| !third.value(row)));
+        assert_eq!(constructions.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
 fn row_group_boundaries_are_vortex_splits() {
     block_on(|handle| async move {
         let session = VortexSession::default().with_handle(handle);

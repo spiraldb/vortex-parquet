@@ -7,6 +7,7 @@
 //! leaving unsupported expressions, dynamic values, and floating-point semantics to Vortex.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use parquet::data_type::ByteArray;
 use parquet::data_type::FixedLenByteArray;
@@ -25,6 +26,7 @@ use vortex::array::arrays::ConstantArray;
 use vortex::array::builtins::ArrayBuiltins;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
+use vortex::dtype::FieldName;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::dtype::extension::Matcher;
@@ -36,16 +38,25 @@ use vortex::expr::lambda::row_count::contains_row_count;
 use vortex::expr::lambda::row_count::substitute_row_count;
 use vortex::expr::stats::bind::StatBinder;
 use vortex::expr::stats::bind::bind_stats;
-use vortex::expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex::extension::datetime::AnyTemporal;
 use vortex::functions::between::Between;
+use vortex::functions::dynamic_expression::DynamicExpression;
+use vortex::functions::dynamic_expression::input_field_name;
 use vortex::mask::Mask;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::Scalar;
+use vortex::scalar_fn::builtin::boolean::Boolean;
 use vortex::scalar_fn::builtin::compare::Compare;
+use vortex::scalar_fn::builtin::get_item::GetItem;
 use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::pack::Pack;
 use vortex::session::VortexSession;
+
+mod prepared;
+pub(crate) use prepared::PreparedProof;
+pub(crate) use prepared::ReaderProofs;
 
 /// Footer or page statistics over one flat physical Parquet column.
 pub(crate) struct ParquetStats<'a> {
@@ -106,30 +117,157 @@ impl StatBinder for ParquetStats<'_> {
 }
 
 /// Returns whether Parquet's statistics prove `expr` false for this entire statistics scope.
+#[cfg(test)]
 pub(crate) fn can_prune(
     expr: &BoundExpression,
     stats: &ParquetStats<'_>,
     session: &VortexSession,
 ) -> VortexResult<bool> {
-    if let Some(prunes) = direct_comparison_prunes(expr, stats) {
-        return Ok(prunes);
+    PruningPredicate::new(expr, session).can_prune(stats)
+}
+
+/// A proof structure used across pages; query readers can share its prepared template.
+///
+/// Only the expression-to-proof rewrite is reused. Each page binds its own statistics, and dynamic
+/// proof nodes still consult their source generation when executed. Keeping the proof alive also
+/// preserves those nodes' generation/scope caches instead of rebuilding them for every page.
+/// This object never caches a pruning result. Reader-owned templates outlive individual passes.
+pub(crate) struct PruningPredicate<'a> {
+    expr: &'a BoundExpression,
+    session: &'a VortexSession,
+    predicate: Arc<PreparedProof>,
+    attempted_generic: bool,
+}
+
+impl<'a> PruningPredicate<'a> {
+    #[cfg(test)]
+    pub(crate) fn new(expr: &'a BoundExpression, session: &'a VortexSession) -> Self {
+        Self {
+            expr,
+            session,
+            predicate: Arc::new(PreparedProof::new(expr.clone())),
+            attempted_generic: false,
+        }
     }
-    if let Some(prunes) = direct_between_prunes(expr, stats) {
-        return Ok(prunes);
+
+    pub(crate) fn shared(
+        expr: &'a BoundExpression,
+        session: &'a VortexSession,
+        predicate: Arc<PreparedProof>,
+    ) -> Self {
+        Self {
+            expr,
+            session,
+            predicate,
+            attempted_generic: false,
+        }
     }
-    let Some(predicate) = expr.falsify(session)? else {
-        return Ok(false);
-    };
-    let predicate = bind_stats(predicate, stats)?;
-    let input = ConstantArray::new(Scalar::null(stats.dtype.as_nullable()), 1).into_array();
-    let mut applied = input.apply_bound(&predicate)?;
-    if contains_row_count(&applied) {
-        let count = ConstantArray::new(stats.row_count, 1).into_array();
-        applied = substitute_row_count(applied, &count)?;
+
+    pub(crate) fn can_prune(&mut self, stats: &ParquetStats<'_>) -> VortexResult<bool> {
+        // Once generic pruning is needed, its retained dynamic proof already refreshes the
+        // source. Avoid reading and optimizing that same dynamic predicate again for every page.
+        let direct = if !self.attempted_generic {
+            direct_predicate_prunes(self.expr, stats, &StatsInput::Root)?
+        } else {
+            direct_comparison_prunes(self.expr, stats, &StatsInput::Root)
+                .or_else(|| direct_between_prunes(self.expr, stats, &StatsInput::Root))
+        };
+        if let Some(prunes) = direct {
+            return Ok(prunes);
+        }
+        let predicate = self.predicate.get(self.session)?;
+        self.attempted_generic = true;
+        let Some(predicate) = predicate else {
+            return Ok(false);
+        };
+        let predicate = bind_stats(predicate.clone(), stats)?;
+        let input = ConstantArray::new(Scalar::null(stats.dtype.as_nullable()), 1).into_array();
+        let mut applied = input.apply_bound(&predicate)?;
+        if contains_row_count(&applied) {
+            let count = ConstantArray::new(stats.row_count, 1).into_array();
+            applied = substitute_row_count(applied, &count)?;
+        }
+        let mut ctx = self.session.create_execution_ctx();
+        let mask = applied.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+        Ok(mask.value(0))
     }
-    let mut ctx = session.create_execution_ctx();
-    let mask = applied.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-    Ok(mask.value(0))
+}
+
+/// The same physical column, either at the reader root or in a unary dynamic source's scope.
+enum StatsInput {
+    Root,
+    Dynamic(FieldName),
+}
+
+impl StatsInput {
+    fn matches(&self, mut expr: &BoundExpression) -> bool {
+        // CF's dynamic scope adapter packs named fields around the unary input. Follow just
+        // these field projections, borrowing the original nodes instead of optimizing the
+        // entire current predicate (which can also contain large opaque callback subtrees).
+        while let Some(field) = expr.as_opt::<GetItem>() {
+            let packed = expr.child(0);
+            let Some(pack) = packed.as_opt::<Pack>() else {
+                break;
+            };
+            if pack.nullability.is_nullable() {
+                return false;
+            }
+            let Some(index) = pack.names.find(field) else {
+                return false;
+            };
+            expr = packed.child(index);
+        }
+        match self {
+            Self::Root => expr.is_root(),
+            Self::Dynamic(name) => {
+                expr.as_opt::<GetItem>().is_some_and(|field| field == name)
+                    && expr.child(0).is_root()
+            }
+        }
+    }
+}
+
+/// Prove simple bounds before asking the generic rewrite cache. A disjoint conjunct is already
+/// sufficient even when its siblings are opaque callbacks. Unknown branches retain generic
+/// pruning, and dynamic sources are read here at execution time, never when a future is built.
+fn direct_predicate_prunes(
+    expr: &BoundExpression,
+    stats: &ParquetStats<'_>,
+    input: &StatsInput,
+) -> VortexResult<Option<bool>> {
+    if let Some(prunes) = direct_comparison_prunes(expr, stats, input) {
+        return Ok(Some(prunes));
+    }
+    if let Some(prunes) = direct_between_prunes(expr, stats, input) {
+        return Ok(Some(prunes));
+    }
+    if let Some(operator) = expr.as_opt::<Boolean>() {
+        let lhs = direct_predicate_prunes(expr.child(0), stats, input)?;
+        if *operator == BooleanOperator::And && lhs == Some(true) {
+            return Ok(Some(true));
+        }
+        let rhs = direct_predicate_prunes(expr.child(1), stats, input)?;
+        return Ok(match (operator, lhs, rhs) {
+            (BooleanOperator::And, _, Some(true)) => Some(true),
+            (BooleanOperator::And, Some(lhs), Some(rhs)) => Some(lhs || rhs),
+            (BooleanOperator::Or, Some(lhs), Some(rhs)) => Some(lhs && rhs),
+            _ => None,
+        });
+    }
+    if let Some(options) = expr.as_opt::<DynamicExpression>()
+        && matches!(input, StatsInput::Root)
+        && expr.children().len() == 1
+        && expr.child(0).is_root()
+    {
+        let name = input_field_name(0);
+        let scope = DType::struct_(
+            [(name.clone(), stats.dtype.clone())],
+            Nullability::NonNullable,
+        );
+        let current = options.current(&scope)?;
+        return direct_predicate_prunes(&current, stats, &StatsInput::Dynamic(name));
+    }
+    Ok(None)
 }
 
 /// Evaluate the bounds proof for supported root/literal comparisons without building a generic
@@ -137,7 +275,11 @@ pub(crate) fn can_prune(
 /// bounds cannot disprove the predicate. Null rows cannot satisfy these comparisons either.
 /// Temporal values use their integer storage order after checking that units and timezone match.
 /// Floats, other extensions and other expressions keep the generic rewrite path.
-fn direct_comparison_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) -> Option<bool> {
+fn direct_comparison_prunes(
+    expr: &BoundExpression,
+    stats: &ParquetStats<'_>,
+    input: &StatsInput,
+) -> Option<bool> {
     if !stats.min_max_safe
         || !match stats.dtype {
             DType::Primitive(ptype, _) => ptype.is_int(),
@@ -149,9 +291,9 @@ fn direct_comparison_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) ->
         return None;
     }
     let operator = expr.as_opt::<Compare>()?.operator();
-    let (operator, value) = if expr.child(0).is_root() {
+    let (operator, value) = if input.matches(expr.child(0)) {
         (operator, expr.child(1).as_opt::<Literal>()?)
-    } else if expr.child(1).is_root() {
+    } else if input.matches(expr.child(1)) {
         (operator.swap(), expr.child(0).as_opt::<Literal>()?)
     } else {
         return None;
@@ -177,7 +319,11 @@ fn direct_comparison_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) ->
 
 /// Check a root/literal interval directly, preserving the generic path for Boolean expressions.
 #[inline(never)]
-fn direct_between_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) -> Option<bool> {
+fn direct_between_prunes(
+    expr: &BoundExpression,
+    stats: &ParquetStats<'_>,
+    input: &StatsInput,
+) -> Option<bool> {
     if !stats.min_max_safe
         || !match stats.dtype {
             DType::Primitive(ptype, _) => ptype.is_int(),
@@ -189,7 +335,7 @@ fn direct_between_prunes(expr: &BoundExpression, stats: &ParquetStats<'_>) -> Op
         return None;
     }
     if let Some(options) = expr.as_opt::<Between>() {
-        if !expr.child(0).is_root() {
+        if !input.matches(expr.child(0)) {
             return None;
         }
         let lower = expr.child(1).as_opt::<Literal>()?;
@@ -413,7 +559,10 @@ pub(crate) fn min_max_trustworthy(statistics: &Statistics, descriptor: &ColumnDe
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering as AtomicOrdering;
 
     use arrow_array::ArrayRef;
     use arrow_array::RecordBatch;
@@ -433,8 +582,11 @@ mod tests {
     use vortex::dtype::DecimalDType;
     use vortex::error::VortexResult;
     use vortex::expr::Expression;
+    use vortex::expr::and;
     use vortex::expr::between;
+    use vortex::expr::dynamic_expression;
     use vortex::expr::eq;
+    use vortex::expr::get_item;
     use vortex::expr::gt;
     use vortex::expr::gt_eq;
     use vortex::expr::is_not_null;
@@ -443,15 +595,333 @@ mod tests {
     use vortex::expr::lt;
     use vortex::expr::lt_eq;
     use vortex::expr::not_eq;
+    use vortex::expr::or;
+    use vortex::expr::pack;
     use vortex::expr::root;
+    use vortex::expr::stats::StatsSessionExt;
+    use vortex::expr::stats::rewrite::StatsRewriteRule;
     use vortex::extension::datetime::Date;
     use vortex::extension::datetime::Time;
     use vortex::extension::datetime::TimeUnit;
     use vortex::extension::datetime::Timestamp;
     use vortex::functions::between::BetweenOptions;
     use vortex::functions::between::StrictComparison;
+    use vortex::functions::dynamic_expression::DynamicExpressionSource;
+    use vortex::functions::dynamic_expression::input_field_name;
+    use vortex::scalar_fn::ScalarFnId;
+    use vortex::scalar_fn::ScalarFnVTable;
 
     use super::*;
+
+    #[derive(Debug)]
+    struct Threshold {
+        value: AtomicUsize,
+        with_null: bool,
+    }
+
+    impl fmt::Display for Threshold {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("pruning-test-threshold")
+        }
+    }
+
+    impl DynamicExpressionSource for Threshold {
+        fn generation(&self) -> u64 {
+            self.value.load(AtomicOrdering::SeqCst) as u64
+        }
+
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            let input = get_item(
+                "physical",
+                pack(
+                    [("physical", get_item(input_field_name(0), root()))],
+                    Nullability::NonNullable,
+                ),
+            );
+            let expr = lt(
+                input.clone(),
+                lit(i64::try_from(self.value.load(AtomicOrdering::SeqCst))?),
+            );
+            if self.with_null {
+                or(expr, is_null(input)).bind(scope)
+            } else {
+                expr.bind(scope)
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountComparisonProofs(Arc<AtomicUsize>);
+
+    impl StatsRewriteRule for CountComparisonProofs {
+        fn scalar_fn_id(&self) -> ScalarFnId {
+            Compare.id()
+        }
+
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+
+        fn falsify(
+            &self,
+            _expr: &BoundExpression,
+            _session: &VortexSession,
+        ) -> VortexResult<Option<BoundExpression>> {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn sharing_a_ready_template_preserves_the_first_cheap_check_of_each_pass() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let rewrites = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountComparisonProofs(Arc::clone(&rewrites)));
+        let source = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: false,
+        });
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let expr = dynamic_expression(source as Arc<dyn DynamicExpressionSource>, [root()])
+            .bind(&dtype)?;
+        let owner = ReaderProofs::default();
+        let shared = owner.get(&expr, &session);
+        // Another row group already requested the generic template. The next pass should still
+        // have its normal first chance at the direct comparison, without compiling its body.
+        assert!(shared.get(&session)?.is_some());
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 0);
+        let mut pass = PruningPredicate::shared(&expr, &session, shared);
+        let high = Statistics::int64(Some(7), Some(9), None, Some(0), false);
+        assert!(pass.can_prune(&ParquetStats {
+            dtype: &dtype,
+            statistics: &high,
+            row_count: 3,
+            min_max_safe: true
+        })?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_readers_prepare_one_shared_proof_under_concurrency() -> VortexResult<()> {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let session = VortexSession::default();
+        let rewrites = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountComparisonProofs(Arc::clone(&rewrites)));
+        let barrier = Arc::new(Barrier::new(16));
+        let results = thread::scope(|scope| {
+            let workers = (0..16)
+                .map(|_| {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || -> VortexResult<_> {
+                        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+                        // Each file binds its own tree: sharing must not require equal Arc addresses.
+                        let expr = lt(root(), lit(5i64)).bind(&dtype)?;
+                        let owner = ReaderProofs::default();
+                        barrier.wait();
+                        let proof = owner.get(&expr, &session);
+                        proof.get(&session)?;
+                        Ok((owner, proof))
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<VortexResult<Vec<_>>>()
+        })?;
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            results
+                .iter()
+                .all(|(_, proof)| Arc::ptr_eq(proof, &results[0].1))
+        );
+
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let expr = lt(root(), lit(5i64)).bind(&dtype)?;
+        let owner = ReaderProofs::default();
+        assert!(!Arc::ptr_eq(&owner.get(&expr, &session), &results[0].1));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_proof_rebinds_pages_and_refreshes_each_dynamic_generation() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let rewrites = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountComparisonProofs(Arc::clone(&rewrites)));
+        let threshold = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: true,
+        });
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let bind = || {
+            dynamic_expression(
+                Arc::clone(&threshold) as Arc<dyn DynamicExpressionSource>,
+                [root()],
+            )
+            .bind(&dtype)
+        };
+        let expr1 = bind()?;
+        let expr2 = bind()?;
+        let owner1 = ReaderProofs::default();
+        let owner2 = ReaderProofs::default();
+        let first = owner1.get(&expr1, &session);
+        let second = owner2.get(&expr2, &session);
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut a = PruningPredicate::shared(&expr1, &session, first);
+        let mut b = PruningPredicate::shared(&expr2, &session, second);
+        let low = Statistics::int64(Some(1), Some(3), None, Some(0), false);
+        let high = Statistics::int64(Some(7), Some(9), None, Some(0), false);
+        let stats = |statistics| ParquetStats {
+            dtype: &dtype,
+            statistics,
+            row_count: 3,
+            min_max_safe: true,
+        };
+        assert!(!a.can_prune(&stats(&low))?);
+        assert!(b.can_prune(&stats(&high))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 1);
+        threshold.value.store(10, AtomicOrdering::SeqCst);
+        assert!(!b.can_prune(&stats(&high))?);
+        assert!(!a.can_prune(&stats(&low))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 2);
+        threshold.value.store(1, AtomicOrdering::SeqCst);
+        assert!(a.can_prune(&stats(&low))?);
+        assert!(b.can_prune(&stats(&high))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn session_lookup_does_not_retain_a_dropped_query_source() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let source = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: true,
+        });
+        let weak = Arc::downgrade(&source);
+        {
+            let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+            let expr = dynamic_expression(
+                Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+                [root()],
+            )
+            .bind(&dtype)?;
+            let owner = ReaderProofs::default();
+            owner.get(&expr, &session).get(&session)?;
+        }
+        drop(source);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reused_page_proof_binds_each_page_and_follows_dynamic_generations() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let rewrites = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountComparisonProofs(Arc::clone(&rewrites)));
+        let threshold = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: true,
+        });
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let expr = dynamic_expression(
+            Arc::clone(&threshold) as Arc<dyn DynamicExpressionSource>,
+            [root()],
+        )
+        .bind(&dtype)?;
+        let mut predicate = PruningPredicate::new(&expr, &session);
+        let low = Statistics::int64(Some(1), Some(3), None, Some(0), false);
+        let high = Statistics::int64(Some(7), Some(9), None, Some(0), false);
+        let scope = |statistics| ParquetStats {
+            dtype: &dtype,
+            statistics,
+            row_count: 3,
+            min_max_safe: true,
+        };
+
+        assert!(!predicate.can_prune(&scope(&low))?);
+        assert!(predicate.can_prune(&scope(&high))?);
+        assert!(predicate.can_prune(&scope(&high))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 1);
+
+        // Loosening must revive the high page; tightening must then exclude the low one too.
+        threshold.value.store(10, AtomicOrdering::SeqCst);
+        assert!(!predicate.can_prune(&scope(&high))?);
+        assert!(!predicate.can_prune(&scope(&low))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 2);
+        threshold.value.store(1, AtomicOrdering::SeqCst);
+        assert!(predicate.can_prune(&scope(&low))?);
+        assert!(predicate.can_prune(&scope(&high))?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_bounds_precheck_avoids_generic_rewrites_and_keeps_unknown_disjuncts()
+    -> VortexResult<()> {
+        let session = VortexSession::default();
+        let rewrites = Arc::new(AtomicUsize::new(0));
+        session
+            .stats()
+            .register_rewrite(CountComparisonProofs(Arc::clone(&rewrites)));
+        let threshold = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: false,
+        });
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let expr = dynamic_expression(
+            Arc::clone(&threshold) as Arc<dyn DynamicExpressionSource>,
+            [root()],
+        )
+        .bind(&dtype)?;
+        let mut predicate = PruningPredicate::new(&expr, &session);
+        let statistics = Statistics::int64(Some(7), Some(9), None, Some(0), false);
+        let stats = ParquetStats {
+            dtype: &dtype,
+            statistics: &statistics,
+            row_count: 3,
+            min_max_safe: true,
+        };
+        assert!(predicate.can_prune(&stats)?);
+        threshold.value.store(10, AtomicOrdering::SeqCst);
+        assert!(!predicate.can_prune(&stats)?);
+        threshold.value.store(1, AtomicOrdering::SeqCst);
+        assert!(predicate.can_prune(&stats)?);
+        assert_eq!(rewrites.load(AtomicOrdering::SeqCst), 0);
+
+        // Bounds can disprove an AND despite an unknown sibling, but not an OR.
+        let bounds = lt(root(), lit(5i64));
+        let unknown = is_null(root());
+        assert_eq!(
+            direct_predicate_prunes(
+                &and(bounds.clone(), unknown.clone()).bind(&dtype)?,
+                &stats,
+                &StatsInput::Root,
+            )?,
+            Some(true),
+        );
+        assert_eq!(
+            direct_predicate_prunes(
+                &or(bounds, unknown).bind(&dtype)?,
+                &stats,
+                &StatsInput::Root,
+            )?,
+            None,
+        );
+        Ok(())
+    }
 
     fn prunes(
         expr: &Expression,
