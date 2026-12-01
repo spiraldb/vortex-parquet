@@ -3,8 +3,8 @@
 # can accept code that Vortex's own CI would reject.
 #
 # `rustfmt.toml` uses unstable options, so formatting needs a nightly on top of this pin — the same
-# pinned nightly Vortex uses (`NIGHTLY_TOOLCHAIN` in its own CI workflow). This repo has no CI, so
-# nothing enforces that automatically; see README's Development section for the command.
+# pinned nightly Vortex uses (`NIGHTLY_TOOLCHAIN` in its own CI workflow). See the development
+# instructions for the formatting command.
 [toolchain]
 channel = "1.100.0"
 components = ["rust-src", "rustfmt", "clippy", "rust-analyzer"]

@@ -18,6 +18,18 @@ cargo run --release --locked -p benchmarks -- \
 
 See [TPC workload provenance](tpc-sql/README.md) for the query sources.
 
+## Pull request benchmarks
+
+Apply the `benchmark` label to a pull request in this repository to compare its exact base and head
+commits at scale 10. Each suite gets a RunsOn c7i metal runner. That runner builds both versions of
+the Parquet harness and generates one shared set of Zstd Parquet files with DuckDB's TPC extensions.
+
+The workflow runs DataFusion through this repository's Parquet reader. For each query, it runs both
+revisions, then repeats the pair in reverse order. Every invocation has one warmup and two timed
+executions. The job summary shows per-query wall-time medians and their sum. The artifact includes
+raw samples, per-query logs, commit IDs, and verification results. Both revisions must return the
+same answer digest and row count for every query.
+
 ## I/O
 
 `--io auto` uses `FileReadAt` for local files and object storage for remote paths. Configure concurrency

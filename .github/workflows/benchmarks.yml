@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+name: PR benchmarks at SF10
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parquet-sf10-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DUCKDB_VERSION: v1.5.5
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_BENCH_DEBUG: "0"
+  RUSTFLAGS: "-C target-cpu=native"
+  SOURCE_DATE_EPOCH: "0"
+
+jobs:
+  compare:
+    if: github.event.label.name == 'benchmark' && github.event.pull_request.head.repo.full_name == github.repository
+    name: ${{ matrix.suite }} SF10 · base vs head
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tpch, tpcds]
+    runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}/family=c7i.metal-24xl/image=ubuntu24-full-x64/extras=s3-cache/volume=120gb:gp3
+    timeout-minutes: 90
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+        with:
+          sccache: s3
+      - name: Check out PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check out PR base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: pr-base
+          persist-credentials: false
+      - name: Check out shared benchmark tuning script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vortex-data/vortex
+          ref: 7b5dc3a10157aaabdca81fca3db76f9ce8eb3769
+          path: vortex-benchmark-tools
+          sparse-checkout: scripts/setup-benchmark.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: spiraldb/actions/.github/actions/setup-rust@ac3276d88b3b44e83b2850ad79a04d3d61569726
+        with:
+          sccache: "true"
+          dependency_cache: "false"
+      - uses: vortex-data/vortex/.github/actions/setup-flatc@7b5dc3a10157aaabdca81fca3db76f9ce8eb3769
+      - name: Install Protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Build both benchmark binaries
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C pr-base rev-parse HEAD)" = "$BASE_SHA"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/parquet-target"
+          mkdir -p "$RUNNER_TEMP/parquet-bin"
+          (cd pr-base && cargo build --locked --profile bench -p benchmarks)
+          install "$CARGO_TARGET_DIR/release/benchmarks" "$RUNNER_TEMP/parquet-bin/base"
+          cargo build --locked --profile bench -p benchmarks
+          install "$CARGO_TARGET_DIR/release/benchmarks" "$RUNNER_TEMP/parquet-bin/head"
+      - name: Generate one Parquet dataset at scale 10
+        shell: bash
+        run: |
+          tools="$RUNNER_TEMP/parquet-bin"
+          curl -fsSL --retry 3 \
+            "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip" \
+            -o "$tools/duckdb.zip"
+          unzip -q "$tools/duckdb.zip" -d "$tools"
+          curl -fsSL --retry 3 \
+            "https://extensions.duckdb.org/$DUCKDB_VERSION/linux_amd64/$SUITE.duckdb_extension.gz" \
+            -o "$tools/$SUITE.duckdb_extension.gz"
+          gzip -d "$tools/$SUITE.duckdb_extension.gz"
+          python3 benchmarks/scripts/compare-pr.py generate --suite "$SUITE" --scale 10 \
+            --duckdb "$tools/duckdb" --extension "$tools/$SUITE.duckdb_extension" \
+            --data "$RUNNER_TEMP/parquet-sf10"
+      - name: Tune the benchmark machine
+        shell: bash
+        run: |
+          sudo bash vortex-benchmark-tools/scripts/setup-benchmark.sh
+          cat /tmp/vortex-benchmark.env >> "$GITHUB_ENV"
+      - name: Compare base and head
+        shell: bash
+        run: |
+          tools="$RUNNER_TEMP/parquet-bin"
+          output="$RUNNER_TEMP/parquet-results"
+          taskset -c "$BENCH_CPUS" python3 benchmarks/scripts/compare-pr.py compare \
+            --suite "$SUITE" --scale 10 --base "$tools/base" --head "$tools/head" \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
+            --data "$RUNNER_TEMP/parquet-sf10" --sql "benchmarks/tpc-sql/$SUITE" \
+            --output "$output"
+          cat "$output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload query timings and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.suite }}-sf10-base-head-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parquet-results
+          retention-days: 7
