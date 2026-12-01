@@ -13,6 +13,7 @@
 #![allow(deprecated)]
 
 mod buffer_pool;
+mod codec;
 mod dictionary_set;
 mod hybrid_codes;
 
@@ -334,7 +335,11 @@ fn decompress_page(
     let output = &mut buffer.0;
     output.extend_from_slice(&compressed.buffer()[..offset]);
     let expected_values = uncompressed_size - offset;
-    if compression == Compression::SNAPPY
+    if matches!(compression, Compression::ZSTD(_)) {
+        if expected_values != 0 {
+            codec::zstd(&compressed.buffer()[offset..], output, expected_values)?;
+        }
+    } else if compression == Compression::SNAPPY
         && let Some(decode) = snappy_decoder
     {
         match decode {

@@ -5746,6 +5746,7 @@ dependencies = [
  "simdutf8",
  "thrift",
  "vortex",
+ "zstd 0.14.4",
 ]
 
 [[package]]
