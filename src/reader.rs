@@ -94,7 +94,9 @@ use crate::offset_index_is_sound;
 use crate::pages;
 use crate::segments::SegmentTable;
 use crate::statistics::ParquetStats;
-use crate::statistics::can_prune;
+use crate::statistics::PreparedProof;
+use crate::statistics::PruningPredicate;
+use crate::statistics::ReaderProofs;
 use crate::statistics::page_index_statistics;
 
 /// A field decode with lazily loaded offset indexes attached to parquet-rs and retained in their
@@ -162,6 +164,7 @@ pub struct ParquetFieldReader {
     offset_indexes: Arc<OnceLock<SharedIndexedDecode>>,
     /// Dictionary values are tiny and immutable; native `DictReader` retains the same thing.
     dictionary_values: Arc<OnceLock<ArrayRef>>,
+    pruning_proofs: ReaderProofs,
 }
 
 impl ParquetFieldReader {
@@ -188,6 +191,7 @@ impl ParquetFieldReader {
             page_pruning_indexes: Arc::new(OnceLock::new()),
             offset_indexes: Arc::new(OnceLock::new()),
             dictionary_values: Arc::new(OnceLock::new()),
+            pruning_proofs: ReaderProofs::default(),
         })
     }
 
@@ -1292,6 +1296,7 @@ fn page_pruning_mask(
     row_range: &Range<u64>,
     expr: &BoundExpression,
     session: &VortexSession,
+    prepared: Arc<PreparedProof>,
 ) -> VortexResult<Option<Mask>> {
     let offset_index = &indexes.offset;
     let column_index = &indexes.column;
@@ -1310,6 +1315,7 @@ fn page_pruning_mask(
 
     let len = usize::try_from(row_range.end - row_range.start)?;
     let mut pruned_ranges = Vec::new();
+    let mut predicate = PruningPredicate::shared(expr, session, prepared);
     for page in 0..page_count {
         let start = page_locations[page].first_row_index;
         let end = page_locations
@@ -1334,18 +1340,14 @@ fn page_pruning_mask(
         let Some(statistics) = page_index_statistics(column_index, page, null_count) else {
             return Ok(None);
         };
-        let prune = can_prune(
-            expr,
-            &ParquetStats {
-                dtype,
-                statistics: &statistics,
-                row_count: page_rows,
-                // Column indexes always use the type-defined order. Deprecated footer statistics
-                // are handled separately below.
-                min_max_safe: true,
-            },
-            session,
-        )?;
+        let prune = predicate.can_prune(&ParquetStats {
+            dtype,
+            statistics: &statistics,
+            row_count: page_rows,
+            // Column indexes always use the type-defined order. Deprecated footer statistics
+            // are handled separately below.
+            min_max_safe: true,
+        })?;
         if !prune {
             continue;
         }
@@ -1707,6 +1709,7 @@ impl LayoutReader for ParquetFieldReader {
                 (statistics, min_max_safe)
             });
         let dynamic = DynamicExprUpdates::new(expr).is_some();
+        let prepared_proof = self.pruning_proofs.get(expr, &self.session);
         if !dynamic && let Some((statistics, min_max_safe)) = &footer_statistics {
             let stats = ParquetStats {
                 dtype: self.layout.dtype(),
@@ -1714,7 +1717,9 @@ impl LayoutReader for ParquetFieldReader {
                 row_count: self.layout.row_count(),
                 min_max_safe: *min_max_safe,
             };
-            if can_prune(expr, &stats, &self.session)? {
+            if PruningPredicate::shared(expr, &self.session, Arc::clone(&prepared_proof))
+                .can_prune(&stats)?
+            {
                 return Ok(MaskFuture::ready(Mask::new_false(mask.len())));
             }
         }
@@ -1763,16 +1768,13 @@ impl LayoutReader for ParquetFieldReader {
             // statistics first refusal before any page-index request is registered.
             if dynamic
                 && let Some((statistics, min_max_safe)) = &footer_statistics
-                && can_prune(
-                    &expr,
-                    &ParquetStats {
+                && PruningPredicate::shared(&expr, &session, Arc::clone(&prepared_proof))
+                    .can_prune(&ParquetStats {
                         dtype: &dtype,
                         statistics,
                         row_count,
                         min_max_safe: *min_max_safe,
-                    },
-                    &session,
-                )?
+                    })?
             {
                 return Ok(Mask::new_false(mask.len()));
             }
@@ -1803,8 +1805,15 @@ impl LayoutReader for ParquetFieldReader {
                 )
                 .await?;
                 if let Some(indexes) = indexes
-                    && let Some(page_mask) =
-                        page_pruning_mask(&indexes, &dtype, row_count, &row_range, &expr, &session)?
+                    && let Some(page_mask) = page_pruning_mask(
+                        &indexes,
+                        &dtype,
+                        row_count,
+                        &row_range,
+                        &expr,
+                        &session,
+                        prepared_proof,
+                    )?
                 {
                     return Ok(mask.bitand(&page_mask));
                 }

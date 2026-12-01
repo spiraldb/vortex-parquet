@@ -13,6 +13,7 @@
 #![allow(deprecated)]
 
 mod buffer_pool;
+mod codec;
 mod dictionary_set;
 mod hybrid_codes;
 
@@ -334,7 +335,11 @@ fn decompress_page(
     let output = &mut buffer.0;
     output.extend_from_slice(&compressed.buffer()[..offset]);
     let expected_values = uncompressed_size - offset;
-    if compression == Compression::SNAPPY
+    if matches!(compression, Compression::ZSTD(_)) {
+        if expected_values != 0 {
+            codec::zstd(&compressed.buffer()[offset..], output, expected_values)?;
+        }
+    } else if compression == Compression::SNAPPY
         && let Some(decode) = snappy_decoder
     {
         match decode {
@@ -3417,25 +3422,27 @@ fn try_build_zero_copy_bytes<'a>(
     ))
 }
 
-fn scatter<T: Default>(values: Vec<T>, valid: Option<Vec<bool>>) -> (Vec<T>, Validity) {
+fn scatter<T: Copy + Default>(values: Vec<T>, valid: Option<Vec<bool>>) -> (Vec<T>, Validity) {
     let Some(valid) = valid else {
         return (values, Validity::NonNullable);
     };
     if valid.iter().all(|is_valid| *is_valid) {
         return (values, Validity::AllValid);
     }
-    let mut next = values.into_iter();
-    let mut out = Vec::with_capacity(valid.len());
-    let mut bits = BitBufferMut::with_capacity(valid.len());
-    for is_valid in valid {
-        bits.append(is_valid);
-        out.push(if is_valid {
-            next.next().unwrap_or_default()
-        } else {
-            T::default()
-        });
+    // The legacy decode callers have chosen their expanded-value path. Pack validity through
+    // the central kernel, then copy contiguous present spans instead of updating a value vector
+    // and a packed bitmap together one row at a time.
+    let bits = BitBuffer::from(valid);
+    let mut out = Vec::with_capacity(bits.len());
+    let mut source = 0;
+    for (start, end) in bits.set_slices() {
+        let count = end - start;
+        out.resize(start, T::default());
+        out.extend_from_slice(&values[source..source + count]);
+        source += count;
     }
-    (out, Validity::from(bits.freeze()))
+    out.resize(bits.len(), T::default());
+    (out, Validity::from(bits))
 }
 
 /// Recognize exactly one canonical RLE definition-level run marking every row present.
@@ -3635,4 +3642,52 @@ fn decimal_array<N: NativeDecimalType>(
         validity,
     )?
     .into_array())
+}
+
+#[cfg(test)]
+mod scatter_tests {
+    use vortex::VortexSessionDefault;
+    use vortex::array::VortexSessionExecute;
+
+    use super::*;
+
+    #[test]
+    fn bulk_scatter_preserves_rows_nulls_and_word_tails() {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        for len in [0, 1, 63, 64, 65, 129, 2049] {
+            for pattern in 0..5 {
+                let expected = (0..len)
+                    .map(|row| {
+                        let present = match pattern {
+                            0 => true,
+                            1 => false,
+                            2 => row % 2 == 0,
+                            3 => ![0, 63, 64, 127, 128, 2048].contains(&row),
+                            _ => row % 129 < 91,
+                        };
+                        present.then_some(i64::try_from(row).unwrap() * 37 + 11)
+                    })
+                    .collect::<Vec<_>>();
+                let values = expected.iter().flatten().copied().collect();
+                let valid = expected.iter().map(Option::is_some).collect();
+                let (result, validity) = scatter(values, Some(valid));
+                assert_eq!(
+                    result,
+                    expected
+                        .iter()
+                        .map(|v| v.unwrap_or_default())
+                        .collect::<Vec<_>>()
+                );
+                let mask = validity.execute_mask(len, &mut ctx).unwrap();
+                assert_eq!(
+                    (0..len).map(|row| mask.value(row)).collect::<Vec<_>>(),
+                    expected.iter().map(Option::is_some).collect::<Vec<_>>()
+                );
+            }
+        }
+        let (values, validity) = scatter(vec![7i32, 11], None);
+        assert_eq!(values, [7, 11]);
+        assert!(matches!(validity, Validity::NonNullable));
+    }
 }
