@@ -15,7 +15,11 @@
 mod buffer_pool;
 mod codec;
 mod dictionary_set;
+mod hybrid_array;
 mod hybrid_codes;
+#[cfg(test)]
+mod memory_tests;
+mod page_validity;
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -38,6 +42,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::io::Read;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Once;
 use std::sync::OnceLock;
@@ -45,6 +50,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
@@ -95,7 +101,9 @@ use vortex::array::IntoArray;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::DecimalArray;
+use vortex::array::arrays::Dict;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::ExtensionArray;
 use vortex::array::arrays::Filter;
@@ -103,14 +111,19 @@ use vortex::array::arrays::Primitive;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::ScalarFn;
 use vortex::array::arrays::ScalarFnArray;
+use vortex::array::arrays::Slice;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::decimal::copy_to_canonical_width;
+use vortex::array::arrays::dict::TakeExecute;
+use vortex::array::arrays::dict::TakeExecuteAdaptor;
 use vortex::array::arrays::filter::FilterExecuteAdaptor;
 use vortex::array::arrays::filter::FilterKernel;
 use vortex::array::arrays::primitive::PrimitiveArrayExt;
 use vortex::array::arrays::scalar_fn::AnyScalarFn;
 use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
+use vortex::array::arrays::slice::SliceExecuteAdaptor;
+use vortex::array::arrays::slice::SliceKernel;
 use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::builders::ArrayBuilder;
@@ -188,7 +201,7 @@ pub fn single_leaf_index(schema: &SchemaDescriptor, root_column: usize) -> Optio
 #[derive(Debug)]
 struct DecodedByteValues {
     values: ByteValues,
-    valid: Option<Arc<[bool]>>,
+    valid: Option<BitBuffer>,
 }
 
 /// PLAIN values borrow one page buffer instead of allocating a reference-counted `Bytes` handle
@@ -240,8 +253,22 @@ struct LazyParquetPage {
     uncompressed_size: usize,
     compression: Compression,
     crc: Option<u32>,
-    decompressed: Arc<OnceLock<Arc<Page>>>,
+    shared: Arc<PageSharedState>,
     snappy_decoder: Option<SnappyDecoderKind>,
+}
+
+#[derive(Debug, Default)]
+struct PageSharedState {
+    decompressed: OnceLock<Arc<Page>>,
+    initialized: Mutex<()>,
+    crc_verified: OnceLock<()>,
+    presence: OnceLock<PresenceDomain>,
+}
+
+#[derive(Debug)]
+struct PresenceDomain {
+    maximum: i16,
+    source: Option<Arc<hybrid_array::Presence>>,
 }
 
 impl LazyParquetPage {
@@ -256,7 +283,7 @@ impl LazyParquetPage {
             uncompressed_size,
             compression,
             crc,
-            decompressed: Arc::new(OnceLock::new()),
+            shared: Arc::new(PageSharedState::default()),
             snappy_decoder: None,
         }
     }
@@ -296,18 +323,68 @@ impl LazyParquetPage {
         {
             return Ok(&self.compressed);
         }
-        if self.decompressed.get().is_none() {
+        if self.shared.decompressed.get().is_none() {
             let page = decompress_page(
                 self.compressed.as_ref(),
                 self.uncompressed_size,
                 self.compression,
                 self.snappy_decoder,
             )?;
-            drop(self.decompressed.set(Arc::new(page)));
+            drop(self.shared.decompressed.set(Arc::new(page)));
         }
-        self.decompressed
+        self.shared
+            .decompressed
             .get()
             .ok_or_else(|| vortex_err!("Parquet page decompression cache was not initialized"))
+    }
+
+    // Callers hold shared.initialized while publishing verification.
+    fn verify_crc(&self) -> VortexResult<()> {
+        if let Some(expected) = self
+            .crc
+            .filter(|_| self.shared.crc_verified.get().is_none())
+        {
+            let actual = crc32fast::hash(self.compressed.buffer());
+            vortex_ensure!(
+                actual == expected,
+                "Parquet page CRC mismatch: expected {expected:#010x}, found {actual:#010x}"
+            );
+            let _ = self.shared.crc_verified.set(());
+        }
+        Ok(())
+    }
+
+    /// Only definition-level framing may use this view: V2 values can still be compressed.
+    fn levels_page(&self) -> VortexResult<&Arc<Page>> {
+        if matches!(self.compressed.as_ref(), Page::DataPageV2 { .. }) {
+            if self.crc.is_some() && self.shared.crc_verified.get().is_none() {
+                let _initializing = self.shared.initialized.lock();
+                self.verify_crc()?;
+            }
+            Ok(&self.compressed)
+        } else {
+            self.page()
+        }
+    }
+
+    fn presence(&self, maximum: i16) -> VortexResult<Option<Arc<hybrid_array::Presence>>> {
+        if self.shared.presence.get().is_none() {
+            // Level framing is captured before any code-initialization lock. V2 does not
+            // decompress values here. This source owns bytes/metadata only, never this page.
+            let page = self.levels_page()?;
+            let (_, source) = dictionary_stream_and_presence(page, maximum)?;
+            drop(self.shared.presence.set(PresenceDomain { maximum, source }));
+        }
+        let domain = self
+            .shared
+            .presence
+            .get()
+            .ok_or_else(|| vortex_err!("page presence publication"))?;
+        vortex_ensure!(
+            domain.maximum == maximum,
+            "shared page definition domain changed"
+        );
+        Ok(domain.source.clone())
     }
 }
 
@@ -438,6 +515,7 @@ pub struct ParquetPageData {
     metrics: Arc<ScanMetrics>,
     decoded_bytes: Arc<OnceLock<DecodedByteValues>>,
     dictionary_codes: Arc<OnceLock<ArrayRef>>,
+    validity_array: Arc<OnceLock<ArrayRef>>,
 }
 
 impl Display for ParquetPageData {
@@ -525,7 +603,7 @@ impl PlainI16Page {
     /// On error its contents are unspecified; values outside the requested range are not decoded.
     pub fn decode_range_into(
         &self,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         output: &mut [MaybeUninit<i16>],
     ) -> VortexResult<()> {
         vortex_ensure!(
@@ -698,8 +776,8 @@ macro_rules! parquet_page_encoding {
                     .data()
                     .options
                     .filter_kernel_threshold(array.data().encoding());
-                // Preserve shared strings, decimals and i64 values, decoded codes and small dictionaries.
-                // Sparse numeric masks also share the values instead of decoding every page.
+                // Keep i32 dictionaries on the encoded-code filter path, like i64 and Decimal.
+                // A dense row mask can still select compact RLE code runs.
                 if (matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_))
                     || array.data().dictionary_codes.get().is_some()
                     || small_dictionary(array.data())
@@ -709,7 +787,7 @@ macro_rules! parquet_page_encoding {
                     ) && (mask.density() <= threshold
                         || matches!(
                             array.dtype(),
-                            DType::Decimal(..) | DType::Primitive(PType::I64, _)
+                            DType::Decimal(..) | DType::Primitive(PType::I32 | PType::I64, _)
                         ))))
                     && let Some(dictionary) = reduce_dictionary_page(array.data(), array.dtype())?
                 {
@@ -725,6 +803,41 @@ macro_rules! parquet_page_encoding {
                     mask,
                     ctx,
                 )?))
+            }
+        }
+
+        impl TakeExecute for $vtable {
+            fn take(
+                array: ArrayView<'_, Self>,
+                indices: &ArrayRef,
+                _ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Option<ArrayRef>> {
+                if !matches!(
+                    array.dtype(),
+                    DType::Primitive(..) | DType::Bool(..) | DType::Decimal(..)
+                ) {
+                    return Ok(None);
+                }
+                reduce_dictionary_page(array.data(), array.dtype())?
+                    .map(|dictionary| dictionary.take(indices.clone()))
+                    .transpose()
+            }
+        }
+        impl SliceKernel for $vtable {
+            fn slice(
+                array: ArrayView<'_, Self>,
+                range: Range<usize>,
+                _ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Option<ArrayRef>> {
+                if !matches!(
+                    array.dtype(),
+                    DType::Primitive(..) | DType::Bool(..) | DType::Decimal(..)
+                ) {
+                    return Ok(None);
+                }
+                reduce_dictionary_page(array.data(), array.dtype())?
+                    .map(|dictionary| dictionary.slice(range))
+                    .transpose()
             }
         }
 
@@ -776,6 +889,13 @@ macro_rules! parquet_page_encoding {
                 index: usize,
                 ctx: &mut ExecutionCtx,
             ) -> VortexResult<Scalar> {
+                if matches!(
+                    array.dtype(),
+                    DType::Primitive(..) | DType::Bool(..) | DType::Decimal(..)
+                ) && let Some(dictionary) = reduce_dictionary_page(array.data(), array.dtype())?
+                {
+                    return dictionary.execute_scalar(index, ctx);
+                }
                 decode_page_parts(array.data(), array.dtype(), ctx)?.execute_scalar(index, ctx)
             }
         }
@@ -788,14 +908,7 @@ macro_rules! parquet_page_encoding {
                 if !array.dtype().is_nullable() {
                     return Ok(Validity::NonNullable);
                 }
-                let page = array.data().page.page()?;
-                let (_, valid) = value_stream_and_validity(
-                    page.as_ref(),
-                    array.data().descriptor.max_def_level(),
-                )?;
-                Ok(valid.map_or(Validity::AllValid, |valid| {
-                    Validity::from(BitBuffer::from(valid))
-                }))
+                page_validity::validity(array.data(), array.len())
             }
         }
     };
@@ -883,6 +996,7 @@ fn new_page_array(
         metrics,
         decoded_bytes: Arc::new(OnceLock::new()),
         dictionary_codes: Arc::new(OnceLock::new()),
+        validity_array: Arc::new(OnceLock::new()),
     };
 
     macro_rules! build {
@@ -1138,7 +1252,7 @@ pub(crate) fn decode_selected_chunk(
     row_count: u64,
     all_locations: &[PageLocation],
     selected_locations: Vec<PageLocation>,
-    row_range: &std::ops::Range<usize>,
+    row_range: &Range<usize>,
     mask: &Mask,
     options: ReaderOptions,
     metrics: Arc<ScanMetrics>,
@@ -1249,7 +1363,7 @@ pub(crate) fn decode_selected_records(
     column_metadata: &ColumnChunkMetaData,
     dtype: &DType,
     row_count: u64,
-    row_range: &std::ops::Range<usize>,
+    row_range: &Range<usize>,
     mask: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
@@ -1288,12 +1402,12 @@ pub(crate) fn decode_selected_records(
             let mut values = values.into_iter();
             let array: BoolArray = match validity {
                 Some(validity) => validity
-                    .into_iter()
+                    .iter()
                     .map(|valid| valid.then(|| values.next()).flatten())
                     .collect(),
                 None => values.collect(),
             };
-            array.into_array()
+            logicalize(array.into_array(), dtype)?
         }
         PhysicalType::INT32 if dtype.is_decimal() => {
             let (values, validity) = selected!(Int32Type);
@@ -1337,11 +1451,7 @@ pub(crate) fn decode_selected_records(
         }
         PhysicalType::BYTE_ARRAY => {
             let (values, validity) = selected!(ByteArrayType);
-            build_bytes(
-                values.iter().map(ByteArray::data),
-                validity.as_deref(),
-                dtype,
-            )?
+            build_bytes(values.iter().map(ByteArray::data), validity.as_ref(), dtype)?
         }
         PhysicalType::FIXED_LEN_BYTE_ARRAY => {
             let (values, validity) = selected!(FixedLenByteArrayType);
@@ -1354,12 +1464,12 @@ pub(crate) fn decode_selected_records(
     }))
 }
 
-type SelectedRecords<T> = (Vec<T>, Option<Vec<bool>>);
+type SelectedRecords<T> = (Vec<T>, Option<BitBuffer>);
 
 fn read_selected_records<T: ParquetDataType>(
     mut reader: ColumnReaderImpl<T>,
     descriptor: &ColumnDescPtr,
-    row_range: &std::ops::Range<usize>,
+    row_range: &Range<usize>,
     mask: &Mask,
 ) -> VortexResult<SelectedRecords<T::T>> {
     let selected = mask.true_count();
@@ -1457,13 +1567,13 @@ fn read_selected_records<T: ParquetDataType>(
             levels
                 .into_iter()
                 .map(|level| level == descriptor.max_def_level())
-                .collect::<Vec<_>>()
+                .collect::<BitBuffer>()
         });
         let expected_values = validity.as_ref().map_or(selected, |validity| {
-            validity.iter().filter(|valid| **valid).count()
+            validity.iter().filter(|valid| *valid).count()
         });
         vortex_ensure!(
-            validity.as_ref().map_or(selected, Vec::len) == selected
+            validity.as_ref().map_or(selected, BitBuffer::len) == selected
                 && values.len() == expected_values,
             "decoded the wrong number of selected Parquet records or values"
         );
@@ -1493,7 +1603,7 @@ fn read_selected_records<T: ParquetDataType>(
         levels
             .into_iter()
             .map(|level| level == descriptor.max_def_level())
-            .collect::<Vec<_>>()
+            .collect::<BitBuffer>()
     });
     Ok((values, validity))
 }
@@ -1660,7 +1770,7 @@ fn decode_page_parts(
     if data.descriptor.physical_type() == PhysicalType::BYTE_ARRAY
         && let Some(decoded) = data.decoded_bytes.get()
     {
-        return build_page_bytes(data, &decoded.values, decoded.valid.as_deref(), dtype, ctx);
+        return build_page_bytes(data, &decoded.values, decoded.valid.as_ref(), dtype, ctx);
     }
     let page = data.page.page()?;
     // Narrow PLAIN integers preserve the requested nullability themselves. A single all-present
@@ -1679,16 +1789,15 @@ fn decode_page_parts(
     };
     let present = valid.as_ref().map_or_else(
         || usize::try_from(data.page.num_values()),
-        |v| Ok(v.iter().filter(|x| **x).count()),
+        |v| Ok(v.iter().filter(|x| *x).count()),
     )?;
     match data.descriptor.physical_type() {
-        PhysicalType::BOOLEAN => decode_bool(data, values, valid, present),
+        PhysicalType::BOOLEAN => logicalize(decode_bool(data, values, valid, present)?, dtype),
         PhysicalType::INT32 if dtype.is_decimal() => {
             decode_decimal_primitive::<Int32Type, i32>(data, values, valid, present, dtype, ctx)
         }
         PhysicalType::INT32 => {
-            if let Some(array) =
-                decode_plain_narrow(data, &values, valid.as_deref(), present, dtype)?
+            if let Some(array) = decode_plain_narrow(data, &values, valid.as_ref(), present, dtype)?
             {
                 return Ok(array);
             }
@@ -1816,15 +1925,15 @@ fn decoded_byte_predicate(
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) -> VortexResult<ArrayRef> {
     let decoded = decoded_byte_values(data)?;
-    let valid = decoded.valid.as_deref();
+    let valid = decoded.valid.as_ref();
 
-    let logical_len = valid.map_or(decoded.values.len(), <[bool]>::len);
+    let logical_len = valid.map_or(decoded.values.len(), BitBuffer::len);
     let mut bits = BitBufferMut::with_capacity(logical_len);
     let mut values = decoded.values.iter();
     match valid {
-        Some(valid) if !valid.iter().all(|is_valid| *is_valid) => {
-            for is_valid in valid {
-                bits.append(if *is_valid {
+        Some(valid) if !valid.iter().all(|is_valid| is_valid) => {
+            for is_valid in valid.iter() {
+                bits.append(if is_valid {
                     predicate(
                         values.next().ok_or_else(|| {
                             vortex_err!("Parquet validity exceeds decoded values")
@@ -1847,8 +1956,8 @@ fn decoded_byte_predicate(
     );
 
     let validity = match valid {
-        Some(valid) if valid.iter().all(|is_valid| *is_valid) => Validity::AllValid,
-        Some(valid) => Validity::from(BitBuffer::from(valid)),
+        Some(valid) if valid.iter().all(|is_valid| is_valid) => Validity::AllValid,
+        Some(valid) => Validity::from(valid.clone()),
         None => Validity::from(dtype.nullability()),
     };
     Ok(BoolArray::new(bits.freeze(), validity.union_nullability(other_nullability)).into_array())
@@ -1857,18 +1966,19 @@ fn decoded_byte_predicate(
 fn decoded_byte_values(data: &ParquetPageData) -> VortexResult<&DecodedByteValues> {
     if data.decoded_bytes.get().is_none() {
         let page = data.page.page()?;
-        let (values, valid) = value_stream_and_validity(page, data.descriptor.max_def_level())?;
-        let present = valid.as_ref().map_or_else(
-            || usize::try_from(data.page.num_values()),
-            |bits| Ok(bits.iter().filter(|bit| **bit).count()),
-        )?;
-        let decoded = decode_byte_values(data, values, present)?;
-        // Another execution may win this race. Both results refer to the same immutable page, so
-        // retaining either decode is correct and lets a later projection reuse it.
-        drop(data.decoded_bytes.set(DecodedByteValues {
-            values: decoded,
-            valid: valid.map(Into::into),
-        }));
+        let _initializing = data.page.shared.initialized.lock();
+        if data.decoded_bytes.get().is_none() {
+            let (values, valid) = value_stream_and_validity(page, data.descriptor.max_def_level())?;
+            let present = valid.as_ref().map_or_else(
+                || usize::try_from(data.page.num_values()),
+                |bits| Ok(bits.true_count()),
+            )?;
+            let decoded = decode_byte_values(data, values, present)?;
+            drop(data.decoded_bytes.set(DecodedByteValues {
+                values: decoded,
+                valid,
+            }));
+        }
     }
     let decoded = data
         .decoded_bytes
@@ -1889,23 +1999,26 @@ fn byte_length_page(data: &ParquetPageData, dtype: &DType) -> VortexResult<Optio
                 .iter()
                 .map(|value| u64::try_from(value.len()))
                 .collect::<Result<Vec<_>, _>>()?;
-            match decoded.valid.as_deref() {
-                Some(valid) if !valid.iter().all(|is_valid| *is_valid) => {
-                    scatter(lengths, Some(valid.to_vec()))
+            match decoded.valid.as_ref() {
+                Some(valid) if !valid.iter().all(|is_valid| is_valid) => {
+                    scatter(lengths, Some(valid.clone()))
                 }
                 Some(_) => (lengths, Validity::AllValid),
                 None => (lengths, Validity::from(dtype.nullability())),
             }
         }
         PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            let page = data.page.page()?;
-            let (_, valid) = value_stream_and_validity(page, data.descriptor.max_def_level())?;
-            let present = valid.as_ref().map_or_else(
-                || usize::try_from(data.page.num_values()),
-                |bits| Ok(bits.iter().filter(|bit| **bit).count()),
-            )?;
+            let len = usize::try_from(data.page.num_values())?;
             let width = u64::try_from(data.descriptor.type_length())?;
-            scatter(vec![width; present], valid)
+            let constant =
+                ConstantArray::new(Scalar::primitive(width, dtype.nullability()), len).into_array();
+            return match page_validity::validity(data, len)? {
+                Validity::Array(mask) => constant.mask(mask).map(Some),
+                Validity::AllInvalid => Ok(Some(
+                    ConstantArray::new(Scalar::null(constant.dtype().clone()), len).into_array(),
+                )),
+                Validity::AllValid | Validity::NonNullable => Ok(Some(constant)),
+            };
         }
         _ => return Ok(None),
     };
@@ -1932,7 +2045,7 @@ fn plain_contains_page(
     let mut cursor = 0;
     let mut bits = BitBufferMut::with_capacity(count);
     for row in 0..count {
-        if valid.as_ref().is_some_and(|valid| !valid[row]) {
+        if valid.as_ref().is_some_and(|valid| !valid.value(row)) {
             bits.append(false);
             continue;
         }
@@ -1961,8 +2074,8 @@ fn plain_contains_page(
         cursor = end;
     }
     let validity = match valid {
-        Some(valid) if valid.iter().all(|valid| *valid) => Validity::AllValid,
-        Some(valid) => Validity::from(BitBuffer::from(valid.as_slice())),
+        Some(valid) if valid.iter().all(|valid| valid) => Validity::AllValid,
+        Some(valid) => Validity::from(valid),
         None => Validity::from(dtype.nullability()),
     };
     Ok(BoolArray::new(
@@ -2185,6 +2298,30 @@ fn compare_plain_narrow(
 pub(crate) fn register_kernels(session: &VortexSession) {
     session.get::<ParquetKernelRegistration>().0.call_once(|| {
         dictionary_set::register(session);
+        hybrid_array::register(session);
+        page_validity::register(session);
+        let kernels = session.kernels();
+        kernels.register_execute_parent_kernel(
+            Dict.id(),
+            ParquetRleDictionary,
+            TakeExecuteAdaptor(ParquetRleDictionary),
+        );
+        kernels.register_execute_parent_kernel(
+            Dict.id(),
+            ParquetPlainDictionary,
+            TakeExecuteAdaptor(ParquetPlainDictionary),
+        );
+        kernels.register_execute_parent_kernel(
+            Slice.id(),
+            ParquetRleDictionary,
+            SliceExecuteAdaptor(ParquetRleDictionary),
+        );
+        kernels.register_execute_parent_kernel(
+            Slice.id(),
+            ParquetPlainDictionary,
+            SliceExecuteAdaptor(ParquetPlainDictionary),
+        );
+
         register_filter_kernels(session);
         register_like_kernels(session);
         register_compare_kernels(session);
@@ -2335,14 +2472,15 @@ fn filter_page_parts(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let page = data.page.page()?;
-    let (values, valid) = value_stream_and_validity(page, data.descriptor.max_def_level())?;
+    let (values, _) = value_stream_and_levels(page, data.descriptor.max_def_level())?;
+    let valid = data.page.presence(data.descriptor.max_def_level())?;
     vortex_ensure!(
         mask.len() == usize::try_from(data.page.num_values())?,
         "filter mask length does not match Parquet page"
     );
-    let present = valid.as_ref().map_or_else(
+    let present = valid.as_deref().map_or_else(
         || usize::try_from(data.page.num_values()),
-        |bits| Ok(bits.iter().filter(|bit| **bit).count()),
+        |bits| Ok(bits.present()),
     )?;
 
     match data.descriptor.physical_type() {
@@ -2353,12 +2491,12 @@ fn filter_page_parts(
             let mut next = decoded.into_iter();
             let result: BoolArray = match selected_valid {
                 Some(valid) => valid
-                    .into_iter()
+                    .iter()
                     .map(|is_valid| is_valid.then(|| next.next()).flatten())
                     .collect(),
                 None => next.collect(),
             };
-            Ok(result.into_array())
+            logicalize(result.into_array(), dtype)
         }
         PhysicalType::INT32 if dtype.is_decimal() => {
             filter_decimal::<Int32Type, i32>(data, values, valid, present, mask, dtype, ctx)
@@ -2387,7 +2525,7 @@ fn filter_page_parts(
             )?;
             build_bytes(
                 decoded.iter().map(ByteArray::data),
-                selected_valid.as_deref(),
+                selected_valid.as_ref(),
                 dtype,
             )
         }
@@ -2411,7 +2549,7 @@ fn filter_page_parts(
 fn filter_primitive<T, N>(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<Arc<hybrid_array::Presence>>,
     present: usize,
     mask: &Mask,
     dtype: &DType,
@@ -2440,7 +2578,7 @@ where
 fn filter_decimal<T, N>(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<Arc<hybrid_array::Presence>>,
     present: usize,
     mask: &Mask,
     dtype: &DType,
@@ -2455,11 +2593,14 @@ where
         let DType::Decimal(decimal_dtype, _) = dtype else {
             vortex_bail!("Parquet decimal decoder received non-decimal dtype {dtype}")
         };
-        return decimal_array(
-            values,
-            *decimal_dtype,
-            Validity::from(dtype.nullability()),
-            ctx,
+        return logicalize(
+            decimal_array(
+                values,
+                *decimal_dtype,
+                Validity::from(dtype.nullability()),
+                ctx,
+            )?,
+            dtype,
         );
     }
     let mut decoder = make_decoder::<T>(data, values, present)?;
@@ -2473,7 +2614,7 @@ where
 fn filter_plain_numeric<N: NativePType>(
     data: &ParquetPageData,
     values: &[u8],
-    valid: Option<&[bool]>,
+    valid: Option<&hybrid_array::Presence>,
     present: usize,
     mask: &Mask,
 ) -> VortexResult<Option<Buffer<N>>> {
@@ -2504,68 +2645,87 @@ fn filter_plain_numeric<N: NativePType>(
 }
 
 /// Uses `Decoder::skip` for false runs and `Decoder::get` for true runs.
+fn selected_validity(validity: Option<&hybrid_array::Presence>, mask: &Mask) -> Option<BitBuffer> {
+    let all = [(0, mask.len())];
+    let slices = match mask.slices() {
+        vortex::mask::AllOr::All => &all[..],
+        vortex::mask::AllOr::None => &[],
+        vortex::mask::AllOr::Some(slices) => slices,
+    };
+    validity.map(|validity| {
+        let mut selected = BitBufferMut::with_capacity(mask.true_count());
+        for &(start, end) in slices {
+            let mut row = start;
+            for (present_start, present_end) in validity.slices(start..end) {
+                selected.append_n(false, present_start - row);
+                selected.append_n(true, present_end - present_start);
+                row = present_end;
+            }
+            selected.append_n(false, end - row);
+        }
+        selected.freeze()
+    })
+}
+
 fn decode_masked<T, N>(
     decoder: &mut dyn Decoder<T>,
-    validity: Option<&[bool]>,
+    validity: Option<&hybrid_array::Presence>,
     mask: &Mask,
-) -> VortexResult<(Vec<N>, Option<Vec<bool>>)>
+) -> VortexResult<(Vec<N>, Option<BitBuffer>)>
 where
     T: ParquetDataType<T = N>,
     N: Default,
 {
-    let all_slice = [(0, mask.len())];
+    let selected_valid = selected_validity(validity, mask);
+    let count = selected_valid
+        .as_ref()
+        .map_or_else(|| mask.true_count(), BitBuffer::true_count);
+    let mut decoded = Vec::with_capacity(count);
+    visit_masked(decoder, validity, mask, |decoder, present| {
+        let offset = decoded.len();
+        decoded.resize_with(offset + present, N::default);
+        let count = decoder
+            .get(&mut decoded[offset..])
+            .map_err(|e| vortex_err!("failed to read selected Parquet values: {e}"))?;
+        vortex_ensure!(count == present, "truncated selected Parquet values");
+        Ok(())
+    })?;
+    Ok((decoded, selected_valid))
+}
+
+fn visit_masked<T: ParquetDataType>(
+    decoder: &mut dyn Decoder<T>,
+    validity: Option<&hybrid_array::Presence>,
+    mask: &Mask,
+    mut read: impl FnMut(&mut dyn Decoder<T>, usize) -> VortexResult<()>,
+) -> VortexResult<()> {
+    let all = [(0, mask.len())];
     let slices = match mask.slices() {
-        vortex::mask::AllOr::All => &all_slice[..],
+        vortex::mask::AllOr::All => &all[..],
         vortex::mask::AllOr::None => &[],
         vortex::mask::AllOr::Some(slices) => slices,
     };
-    let selected_validity = validity.map(|validity| {
-        let mut selected = Vec::with_capacity(mask.true_count());
-        for &(start, end) in slices {
-            selected.extend_from_slice(&validity[start..end]);
-        }
-        selected
-    });
-    let selected_present = selected_validity.as_ref().map_or_else(
-        || mask.true_count(),
-        |valid| valid.iter().filter(|bit| **bit).count(),
-    );
-    let mut decoded = Vec::with_capacity(selected_present);
-    let present_in = |start, end| {
-        validity.map_or(end - start, |validity| {
-            validity[start..end].iter().filter(|bit| **bit).count()
-        })
-    };
-    let mut previous_end = 0;
-    // The final empty range retains the decoder's check of the unselected tail. Ranges are
-    // already cached by Mask, so multiple columns can reuse them without expanding row booleans.
+    let present_in = |start, end| validity.map_or(end - start, |p| p.rank(end) - p.rank(start));
+    let mut previous = 0;
     for (start, end) in slices
         .iter()
         .copied()
         .chain(std::iter::once((mask.len(), mask.len())))
     {
-        let skipped = present_in(previous_end, start);
-        if skipped != 0 {
-            let count = decoder
-                .skip(skipped)
-                .map_err(|error| vortex_err!("failed to skip Parquet values: {error}"))?;
-            vortex_ensure!(count == skipped, "skipped {count} of {skipped} values");
+        let skip = present_in(previous, start);
+        if skip != 0 {
+            let got = decoder
+                .skip(skip)
+                .map_err(|e| vortex_err!("failed to skip Parquet values: {e}"))?;
+            vortex_ensure!(got == skip, "truncated skipped Parquet values");
         }
         let present = present_in(start, end);
         if present != 0 {
-            let offset = decoded.len();
-            decoded.resize_with(offset + present, N::default);
-            let count = decoder
-                .get(&mut decoded[offset..])
-                .map_err(|error| vortex_err!("failed to read selected Parquet values: {error}"))?;
-            vortex_ensure!(
-                count == present,
-                "decoded {count} of {present} selected values"
-            );
+            read(decoder, present)?;
         }
-        previous_end = end;
+        previous = end;
     }
-    Ok((decoded, selected_validity))
+    Ok(())
 }
 
 /// Returns a dictionary's binary payload without decoding codes or validating unreferenced text.
@@ -2635,10 +2795,12 @@ fn materialize_dictionary_bytes(
 /// properties such as fallibility and null sensitivity, and therefore automatically cover new
 /// scalar functions without this crate learning their names.
 fn reduce_dictionary_page(data: &ParquetPageData, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-    if !matches!(
-        data.page.encoding(),
-        Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-    ) {
+    if data.page.is_dictionary_page()
+        || !matches!(
+            data.page.encoding(),
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+        )
+    {
         return Ok(None);
     }
 
@@ -2672,38 +2834,37 @@ fn decode_dictionary_codes(
     let all_present = present_run.is_some();
     let (encoded_codes, valid) = match present_run {
         Some(values) => (values, None),
-        None => value_stream_and_validity(page, data.descriptor.max_def_level())?,
+        None => (
+            value_stream_and_levels(page, data.descriptor.max_def_level())?.0,
+            data.page.presence(data.descriptor.max_def_level())?,
+        ),
     };
+    let _initializing = data.page.shared.initialized.lock();
+    if let Some(codes) = data.dictionary_codes.get() {
+        return Ok(codes.clone());
+    }
     vortex_ensure!(
         !encoded_codes.is_empty(),
         "dictionary code stream has no bit width"
     );
-    let present = valid.as_ref().map_or_else(
-        || usize::try_from(data.page.num_values()),
-        |bits| Ok(bits.iter().filter(|bit| **bit).count()),
+    let len = usize::try_from(data.page.num_values())?;
+    let width = encoded_codes[0];
+    let bytes = encoded_codes.slice(1..);
+    let present = valid.as_ref().map_or(len, |valid| valid.present());
+    // DictArray kernels trust their indices. Check the code domain before exposing the
+    // compressed source, using bounded scratch instead of allocating a dense code array.
+    hybrid_codes::validate(bytes.clone(), width, present, dictionary_len)?;
+    let codes = hybrid_array::codes_with_presence(
+        bytes,
+        width,
+        len,
+        dictionary_len,
+        if all_present { None } else { valid },
+        data.descriptor.max_def_level() != 0,
     )?;
-    let bit_width = encoded_codes[0];
-    let decoded = hybrid_codes::decode(encoded_codes.slice(1..), bit_width, present)?;
-    // Reducing to the maximum lets the compiler validate a block of codes at a time.
-    // Empty/all-null pages have no present codes and therefore need no dictionary entry.
-    vortex_ensure!(
-        decoded
-            .iter()
-            .copied()
-            .max()
-            .is_none_or(|code| { usize::try_from(code).is_ok_and(|code| code < dictionary_len) }),
-        "Parquet dictionary code exceeds dictionary length {}",
-        dictionary_len
-    );
-    let (codes, validity) = if all_present {
-        (decoded, Validity::AllValid)
-    } else {
-        scatter(decoded, valid)
-    };
-    let codes = PrimitiveArray::new(Buffer::from(codes), validity).into_array();
     // Predicate reduction and projection share this immutable page and dictionary. Retain the
-    // validated codes with the page, just as we retain decompressed bytes, so each consumer can
-    // reuse the decode. Concurrent first executions may race; either result is equivalent.
+    // encoded codes with the page, just as we retain decompressed bytes, so each consumer can
+    // reuse preparation. The page's first-use lock serializes publication.
     drop(data.dictionary_codes.set(codes.clone()));
     Ok(codes)
 }
@@ -2814,7 +2975,7 @@ fn make_decoder<T: ParquetDataType>(
 fn plain_numeric_buffer<N: NativePType>(
     data: &ParquetPageData,
     values: &Bytes,
-    valid: Option<&[bool]>,
+    valid: Option<&BitBuffer>,
     present: usize,
 ) -> VortexResult<Option<Buffer<N>>> {
     // Callers already counted present values while decoding definition levels.
@@ -2838,7 +2999,7 @@ fn plain_numeric_buffer<N: NativePType>(
 fn decode_plain_narrow(
     data: &ParquetPageData,
     values: &[u8],
-    valid: Option<&[bool]>,
+    valid: Option<&BitBuffer>,
     present: usize,
     dtype: &DType,
 ) -> VortexResult<Option<ArrayRef>> {
@@ -2923,7 +3084,7 @@ fn decode_plain_narrow(
 fn decode_primitive<T, N>(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
     dtype: &DType,
 ) -> VortexResult<ArrayRef>
@@ -2931,7 +3092,7 @@ where
     T: ParquetDataType<T = N>,
     N: NativePType + Default,
 {
-    if let Some(values) = plain_numeric_buffer::<N>(data, &values, valid.as_deref(), present)? {
+    if let Some(values) = plain_numeric_buffer::<N>(data, &values, valid.as_ref(), present)? {
         let validity = if valid.is_some() {
             Validity::AllValid
         } else {
@@ -2958,7 +3119,7 @@ where
 fn decode_decimal_primitive<T, N>(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
     dtype: &DType,
     ctx: &mut ExecutionCtx,
@@ -2967,7 +3128,7 @@ where
     T: ParquetDataType<T = N>,
     N: NativePType + NativeDecimalType + Default,
 {
-    if let Some(values) = plain_numeric_buffer::<N>(data, &values, valid.as_deref(), present)? {
+    if let Some(values) = plain_numeric_buffer::<N>(data, &values, valid.as_ref(), present)? {
         let DType::Decimal(decimal_dtype, _) = dtype else {
             vortex_bail!("Parquet decimal decoder received non-decimal dtype {dtype}")
         };
@@ -2976,7 +3137,7 @@ where
         } else {
             Validity::NonNullable
         };
-        return decimal_array(values, *decimal_dtype, validity, ctx);
+        return logicalize(decimal_array(values, *decimal_dtype, validity, ctx)?, dtype);
     }
     let mut decoder = make_decoder::<T>(data, values, present)?;
     let mut decoded = vec![N::default(); present];
@@ -2992,7 +3153,7 @@ where
 
 fn build_decimal<N>(
     decoded: Vec<N>,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef>
@@ -3003,7 +3164,10 @@ where
         vortex_bail!("Parquet decimal decoder received non-decimal dtype {dtype}")
     };
     let (values, validity) = scatter(decoded, valid);
-    decimal_array(Buffer::from(values), *decimal_dtype, validity, ctx)
+    logicalize(
+        decimal_array(Buffer::from(values), *decimal_dtype, validity, ctx)?,
+        dtype,
+    )
 }
 
 /// Applies Parquet's logical annotation without going through Arrow.
@@ -3035,7 +3199,7 @@ fn logicalize(array: ArrayRef, dtype: &DType) -> VortexResult<ArrayRef> {
 fn decode_bool(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
 ) -> VortexResult<ArrayRef> {
     let mut decoder = make_decoder::<BoolType>(data, values, present)?;
@@ -3048,7 +3212,7 @@ fn decode_bool(
         "Parquet decoder returned {count} of {present} booleans"
     );
     let result: BoolArray = match valid {
-        Some(valid) if valid.iter().all(|is_valid| *is_valid) => {
+        Some(valid) if valid.iter().all(|is_valid| is_valid) => {
             let mut values = BitBufferMut::with_capacity(decoded.len());
             for value in decoded {
                 values.append(value);
@@ -3058,7 +3222,7 @@ fn decode_bool(
         Some(valid) => {
             let mut next = decoded.into_iter();
             valid
-                .into_iter()
+                .iter()
                 .map(|v| v.then(|| next.next()).flatten())
                 .collect()
         }
@@ -3070,18 +3234,24 @@ fn decode_bool(
 fn decode_bytes(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let decoded = decode_byte_values(data, values, present)?;
-    drop(data.decoded_bytes.set(DecodedByteValues {
-        values: decoded,
-        valid: valid.map(Into::into),
-    }));
+    {
+        // The caller has already opened this page; do not reacquire page() while initializing.
+        let _initializing = data.page.shared.initialized.lock();
+        if data.decoded_bytes.get().is_none() {
+            let decoded = decode_byte_values(data, values, present)?;
+            drop(data.decoded_bytes.set(DecodedByteValues {
+                values: decoded,
+                valid,
+            }));
+        }
+    }
     let decoded = decoded_byte_values(data)?;
-    build_page_bytes(data, &decoded.values, decoded.valid.as_deref(), dtype, ctx)
+    build_page_bytes(data, &decoded.values, decoded.valid.as_ref(), dtype, ctx)
 }
 
 fn decode_byte_values(
@@ -3123,7 +3293,7 @@ fn decode_byte_values(
 fn decode_fixed_bytes(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
@@ -3141,20 +3311,20 @@ fn decode_fixed_bytes(
 
 fn build_fixed_bytes(
     decoded: Vec<FixedLenByteArray>,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
-    let logical_len = valid.as_ref().map_or(decoded.len(), Vec::len);
+    let logical_len = valid.as_ref().map_or(decoded.len(), BitBuffer::len);
     let mut builder = VarBinViewBuilder::with_capacity(dtype.clone(), logical_len);
     let mut next = decoded.into_iter();
     match valid {
-        Some(valid) if valid.iter().all(|is_valid| *is_valid) => {
+        Some(valid) if valid.iter().all(|is_valid| is_valid) => {
             for value in next {
                 builder.append_value(value.data());
             }
         }
         Some(valid) => {
-            for is_valid in valid {
+            for is_valid in valid.iter() {
                 if is_valid {
                     let value = next.next().ok_or_else(|| {
                         vortex_err!("Parquet validity exceeds decoded fixed byte arrays")
@@ -3177,7 +3347,7 @@ fn build_fixed_bytes(
 fn decode_int96(
     data: &ParquetPageData,
     values: Bytes,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     present: usize,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
@@ -3195,7 +3365,7 @@ fn decode_int96(
 
 fn build_int96(
     decoded: Vec<Int96>,
-    valid: Option<Vec<bool>>,
+    valid: Option<BitBuffer>,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
     let DType::Extension(ext) = dtype else {
@@ -3221,21 +3391,21 @@ fn build_int96(
 
 fn build_bytes<'a>(
     decoded: impl ExactSizeIterator<Item = &'a [u8]>,
-    valid: Option<&[bool]>,
+    valid: Option<&BitBuffer>,
     dtype: &DType,
 ) -> VortexResult<ArrayRef> {
-    let logical_len = valid.map_or_else(|| decoded.len(), <[bool]>::len);
+    let logical_len = valid.map_or_else(|| decoded.len(), BitBuffer::len);
     let mut builder = VarBinViewBuilder::with_capacity(dtype.clone(), logical_len);
     let mut next = decoded;
     match valid {
-        Some(valid) if valid.iter().all(|is_valid| *is_valid) => {
+        Some(valid) if valid.iter().all(|is_valid| is_valid) => {
             for value in next {
                 builder.append_value(value);
             }
         }
         Some(valid) => {
-            for is_valid in valid {
-                if *is_valid {
+            for is_valid in valid.iter() {
+                if is_valid {
                     let value = next
                         .next()
                         .ok_or_else(|| vortex_err!("Parquet validity exceeds decoded values"))?;
@@ -3286,7 +3456,7 @@ fn validate_plain_utf8(buffer: &[u8], count: usize) -> VortexResult<()> {
 fn build_page_bytes(
     data: &ParquetPageData,
     decoded: &ByteValues,
-    valid: Option<&[bool]>,
+    valid: Option<&BitBuffer>,
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
@@ -3306,12 +3476,12 @@ fn build_page_bytes(
         }
         let (views, validity) = match valid {
             None => (views.clone(), Validity::from(dtype.nullability())),
-            Some(valid) if valid.iter().all(|valid| *valid) => (views.clone(), Validity::AllValid),
+            Some(valid) if valid.iter().all(|valid| valid) => (views.clone(), Validity::AllValid),
             Some(valid) => {
                 let mut output = BufferMut::with_capacity(valid.len());
                 let mut next = views.iter();
-                for is_valid in valid {
-                    output.push(if *is_valid {
+                for is_valid in valid.iter() {
+                    output.push(if is_valid {
                         *next
                             .next()
                             .ok_or_else(|| vortex_err!("Parquet validity exceeds decoded values"))?
@@ -3323,7 +3493,7 @@ fn build_page_bytes(
                     next.next().is_none(),
                     "Parquet byte decode returned more values than its validity"
                 );
-                (output.freeze(), Validity::from(BitBuffer::from(valid)))
+                (output.freeze(), Validity::from(valid.clone()))
             }
         };
         vortex_ensure!(
@@ -3360,18 +3530,18 @@ fn build_page_bytes(
 /// values elsewhere; those safely decline this path and use the copying builder.
 fn try_build_zero_copy_bytes<'a>(
     decoded: impl ExactSizeIterator<Item = &'a [u8]>,
-    valid: Option<&[bool]>,
+    valid: Option<&BitBuffer>,
     dtype: &DType,
     candidates: &[Bytes],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let mut views =
-        BufferMut::<BinaryView>::with_capacity(valid.map_or_else(|| decoded.len(), <[bool]>::len));
-    let logical_valid = valid.unwrap_or(&[]);
-    let logical_len = valid.map_or_else(|| decoded.len(), <[bool]>::len);
+        BufferMut::<BinaryView>::with_capacity(valid.map_or_else(|| decoded.len(), BitBuffer::len));
+    let logical_valid = valid;
+    let logical_len = valid.map_or_else(|| decoded.len(), BitBuffer::len);
     let mut next = decoded;
     for index in 0..logical_len {
-        if valid.is_some() && !logical_valid[index] {
+        if valid.is_some() && !logical_valid.is_none_or(|valid| valid.value(index)) {
             views.push(BinaryView::default());
             continue;
         }
@@ -3406,8 +3576,8 @@ fn try_build_zero_copy_bytes<'a>(
         "Parquet byte decode returned more values than its validity"
     );
     let validity = match valid {
-        Some(valid) if valid.iter().all(|is_valid| *is_valid) => Validity::AllValid,
-        Some(valid) => Validity::from(BitBuffer::from(valid)),
+        Some(valid) if valid.iter().all(|is_valid| is_valid) => Validity::AllValid,
+        Some(valid) => Validity::from(valid.clone()),
         None => Validity::from(dtype.nullability()),
     };
     let buffers: Arc<[ByteBuffer]> = candidates
@@ -3422,17 +3592,13 @@ fn try_build_zero_copy_bytes<'a>(
     ))
 }
 
-fn scatter<T: Copy + Default>(values: Vec<T>, valid: Option<Vec<bool>>) -> (Vec<T>, Validity) {
-    let Some(valid) = valid else {
+fn scatter<T: Copy + Default>(values: Vec<T>, valid: Option<BitBuffer>) -> (Vec<T>, Validity) {
+    let Some(bits) = valid else {
         return (values, Validity::NonNullable);
     };
-    if valid.iter().all(|is_valid| *is_valid) {
+    if bits.true_count() == bits.len() {
         return (values, Validity::AllValid);
     }
-    // The legacy decode callers have chosen their expanded-value path. Pack validity through
-    // the central kernel, then copy contiguous present spans instead of updating a value vector
-    // and a packed bitmap together one row at a time.
-    let bits = BitBuffer::from(valid);
     let mut out = Vec::with_capacity(bits.len());
     let mut source = 0;
     for (start, end) in bits.set_slices() {
@@ -3496,10 +3662,47 @@ fn single_present_run_values(page: &Page) -> Option<Bytes> {
     (levels == [1]).then(|| buf.slice(end..))
 }
 
+struct DefinitionLevels {
+    bytes: Bytes,
+    count: usize,
+    encoding: Encoding,
+}
+
 fn value_stream_and_validity(
     page: &Page,
     max_def_level: i16,
-) -> VortexResult<(Bytes, Option<Vec<bool>>)> {
+) -> VortexResult<(Bytes, Option<BitBuffer>)> {
+    let (values, levels) = value_stream_and_levels(page, max_def_level)?;
+    let valid = levels
+        .map(|levels| decode_levels(levels.bytes, levels.count, max_def_level, levels.encoding))
+        .transpose()?;
+    Ok((values, valid))
+}
+
+fn dictionary_stream_and_presence(
+    page: &Page,
+    max_def_level: i16,
+) -> VortexResult<(Bytes, Option<Arc<hybrid_array::Presence>>)> {
+    let (values, levels) = value_stream_and_levels(page, max_def_level)?;
+    let valid = levels
+        .map(|levels| {
+            let source = hybrid_array::Presence::encoded(
+                levels.bytes,
+                levels.count,
+                max_def_level,
+                levels.encoding,
+            );
+            source.validate()?;
+            Ok::<_, vortex::error::VortexError>(Arc::new(source))
+        })
+        .transpose()?;
+    Ok((values, valid))
+}
+
+fn value_stream_and_levels(
+    page: &Page,
+    max_def_level: i16,
+) -> VortexResult<(Bytes, Option<DefinitionLevels>)> {
     match page {
         Page::DataPage {
             buf,
@@ -3539,8 +3742,14 @@ fn value_stream_and_validity(
                 }
                 encoding => vortex_bail!("invalid V1 definition-level encoding {encoding}"),
             };
-            let valid = decode_levels(levels, count, max_def_level, *def_level_encoding)?;
-            Ok((buf.slice(end..), Some(valid)))
+            Ok((
+                buf.slice(end..),
+                Some(DefinitionLevels {
+                    bytes: levels,
+                    count,
+                    encoding: *def_level_encoding,
+                }),
+            ))
         }
         Page::DataPageV2 {
             buf,
@@ -3561,13 +3770,14 @@ fn value_stream_and_validity(
                 end <= buf.len(),
                 "V2 definition levels extend past the page"
             );
-            let valid = decode_levels(
-                buf.slice(0..end),
-                usize::try_from(*num_values)?,
-                max_def_level,
-                Encoding::RLE,
-            )?;
-            Ok((buf.slice(end..), Some(valid)))
+            Ok((
+                buf.slice(end..),
+                Some(DefinitionLevels {
+                    bytes: buf.slice(0..end),
+                    count: usize::try_from(*num_values)?,
+                    encoding: Encoding::RLE,
+                }),
+            ))
         }
         // A dictionary page is not a row stream, but its payload is a PLAIN value stream. Modeling
         // that stream as a lazy page array is what permits cast-on-decode and dictionary-value
@@ -3581,45 +3791,39 @@ fn decode_levels(
     count: usize,
     max_level: i16,
     encoding: Encoding,
-) -> VortexResult<Vec<bool>> {
-    // Flat optional columns need only a Boolean result. Decode runs directly into that
-    // buffer instead of materializing i16 levels and then mapping them to validity bytes.
-    // The lookup also rejects malformed repeated levels outside the field's 0..=1 domain.
-    if encoding == Encoding::RLE && max_level == 1 {
-        let mut decoder = RleDecoder::new(1);
-        decoder
-            .set_data(data)
-            .map_err(|e| vortex_err!("failed to initialize definition-level decoder: {e}"))?;
-        let mut valid = vec![false; count];
-        let decoded = decoder
-            .get_batch_with_dict(&[false, true], &mut valid, count)
-            .map_err(|e| vortex_err!("failed to decode definition levels: {e}"))?;
+) -> VortexResult<BitBuffer> {
+    let width = num_required_bits(u64::try_from(max_level)?);
+    let mut rle = RleDecoder::new(width);
+    let mut packed = BitReader::new(data.clone());
+    if encoding == Encoding::RLE {
+        rle.set_data(data)
+            .map_err(|e| vortex_err!("failed to initialize definition levels: {e}"))?;
+    } else {
         vortex_ensure!(
-            decoded == count,
-            "decoded {decoded} of {count} definition levels"
+            encoding == Encoding::BIT_PACKED,
+            "invalid definition-level encoding {encoding}"
         );
-        return Ok(valid);
     }
-    let bit_width = num_required_bits(u64::try_from(max_level)?);
-    let mut levels = vec![0i16; count];
-    let decoded = match encoding {
-        Encoding::RLE => {
-            let mut decoder = RleDecoder::new(bit_width);
-            decoder
-                .set_data(data)
-                .map_err(|e| vortex_err!("failed to initialize definition-level decoder: {e}"))?;
-            decoder
-                .get_batch(&mut levels)
+    let mut bits = BitBufferMut::with_capacity(count);
+    let mut scratch = [0i16; 64];
+    while bits.len() < count {
+        let n = (count - bits.len()).min(scratch.len());
+        let read = if encoding == Encoding::RLE {
+            rle.get_batch(&mut scratch[..n])
                 .map_err(|e| vortex_err!("failed to decode definition levels: {e}"))?
+        } else {
+            packed.get_batch(&mut scratch[..n], usize::from(width))
+        };
+        vortex_ensure!(read == n, "truncated definition levels");
+        for &level in &scratch[..n] {
+            vortex_ensure!(
+                (0..=max_level).contains(&level),
+                "invalid definition levels"
+            );
+            bits.append(level == max_level);
         }
-        Encoding::BIT_PACKED => BitReader::new(data).get_batch(&mut levels, usize::from(bit_width)),
-        encoding => vortex_bail!("invalid definition-level encoding {encoding}"),
-    };
-    vortex_ensure!(
-        decoded == count,
-        "decoded {decoded} of {count} definition levels"
-    );
-    Ok(levels.into_iter().map(|level| level == max_level).collect())
+    }
+    Ok(bits.freeze())
 }
 
 fn decimal_array<N: NativeDecimalType>(
@@ -3642,6 +3846,60 @@ fn decimal_array<N: NativeDecimalType>(
         validity,
     )?
     .into_array())
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_framing_keeps_the_v1_v2_dictionary_value_stream() {
+        let levels = [6, 1, 3, 0x96, 10, 0, 3, 0xe9];
+        let payload = [2, 3, 0xe4, 0xe4];
+        let mut v1 = u32::try_from(levels.len()).unwrap().to_le_bytes().to_vec();
+        v1.extend_from_slice(&levels);
+        v1.extend_from_slice(&payload);
+        let mut v2 = levels.to_vec();
+        v2.extend_from_slice(&payload);
+        let pages = [
+            Page::DataPage {
+                buf: Bytes::from(v1),
+                num_values: 19,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            Page::DataPageV2 {
+                buf: Bytes::from(v2),
+                num_values: 19,
+                encoding: Encoding::RLE_DICTIONARY,
+                num_nulls: 11,
+                num_rows: 19,
+                def_levels_byte_len: 8,
+                rep_levels_byte_len: 0,
+                is_compressed: false,
+                statistics: None,
+            },
+        ];
+        let expected = [
+            true, true, true, false, true, true, false, true, false, false, true, false, false,
+            false, false, false, true, false, false,
+        ];
+        for page in pages {
+            let (values, bits) = dictionary_stream_and_presence(&page, 1).unwrap();
+            assert_eq!(&values[..], payload);
+            assert_eq!(
+                (0..expected.len())
+                    .map(|row| bits.as_ref().unwrap().value(row))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let (values, bytes) = value_stream_and_validity(&page, 1).unwrap();
+            assert_eq!(&values[..], payload);
+            assert_eq!(bytes.unwrap().iter().collect::<Vec<_>>(), expected);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3670,7 +3928,7 @@ mod scatter_tests {
                     })
                     .collect::<Vec<_>>();
                 let values = expected.iter().flatten().copied().collect();
-                let valid = expected.iter().map(Option::is_some).collect();
+                let valid = expected.iter().map(Option::is_some).collect::<BitBuffer>();
                 let (result, validity) = scatter(values, Some(valid));
                 assert_eq!(
                     result,
@@ -3689,5 +3947,109 @@ mod scatter_tests {
         let (values, validity) = scatter(vec![7i32, 11], None);
         assert_eq!(values, [7, 11]);
         assert!(matches!(validity, Validity::NonNullable));
+    }
+}
+
+#[cfg(test)]
+mod metadata_input_tests {
+    use parquet::file::reader::FileReader;
+    use parquet::file::serialized_reader::SerializedFileReader;
+    use vortex::array::arrays::bool::BoolArrayExt;
+
+    use super::*;
+
+    #[test]
+    fn raw_page_validity_requests_are_lazy_cached_and_match_actual_nulls() {
+        use arrow_array::Int32Array;
+        use arrow_array::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::properties::WriterVersion;
+        use vortex::VortexSessionDefault;
+        use vortex::array::VortexSessionExecute;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let expected = (0..4096)
+            .map(|i| (i % 17 != 3).then_some(i % 29))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "v",
+            arrow_schema::DataType::Int32,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(expected.clone()))],
+        )
+        .unwrap();
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let properties = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_dictionary_enabled(false)
+                .set_compression(Compression::ZSTD(Default::default()))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let bytes = Bytes::from(writer.into_inner().unwrap());
+            let file = SerializedFileReader::new(bytes.clone()).unwrap();
+            let column = file.metadata().row_group(0).column(0);
+            let pages = read_compressed_chunk(&bytes, column).unwrap();
+            let page = pages
+                .into_iter()
+                .find(LazyParquetPage::is_data_page)
+                .unwrap();
+            assert!(page.shared.decompressed.get().is_none());
+            let decoded = Arc::clone(&page.shared);
+            let array = new_page_array(
+                page,
+                None,
+                None,
+                column.column_descr_ptr(),
+                DType::Primitive(PType::I32, vortex::dtype::Nullability::Nullable),
+                ReaderOptions::default(),
+                Arc::new(ScanMetrics::default()),
+            )
+            .unwrap();
+            let a = array.validity().unwrap();
+            let b = array.validity().unwrap();
+            assert!(
+                decoded.decompressed.get().is_none(),
+                "validity must not decompress V1 or V2"
+            );
+            let (Validity::Array(a), Validity::Array(b)) = (a, b) else {
+                panic!("mixed validity stays lazy");
+            };
+            assert!(
+                ArrayRef::ptr_eq(&a, &b),
+                "repeat access reuses same lazy child"
+            );
+            assert_eq!(
+                a.dtype(),
+                &DType::Bool(vortex::dtype::Nullability::NonNullable)
+            );
+            let selected = a.slice(61..203).unwrap();
+            assert!(
+                decoded.decompressed.get().is_none(),
+                "slicing validity remains lazy"
+            );
+            let actual = selected.execute::<BoolArray>(&mut ctx).unwrap();
+            if version == WriterVersion::PARQUET_2_0 {
+                assert!(
+                    decoded.decompressed.get().is_none(),
+                    "V2 validity must not decompress value payload"
+                );
+            } else {
+                assert!(
+                    decoded.decompressed.get().is_some(),
+                    "V1 mixed levels are inside compression"
+                );
+            }
+            for (row, value) in expected[61..203].iter().enumerate() {
+                assert_eq!(actual.to_bit_buffer().value(row), value.is_some());
+            }
+        }
     }
 }
