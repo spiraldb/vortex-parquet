@@ -1448,18 +1448,27 @@ fn page_pruning_indexes(
 /// property here, rather than field names or SQL syntax, also covers commuted equalities produced by
 /// expression normalization.
 fn equality_literal(expr: &BoundExpression) -> Option<&Scalar> {
-    if expr.as_opt::<Compare>().copied() != Some(CompareOperator::Eq) {
+    let options = expr.as_opt::<Compare>()?;
+    if options.operator() != CompareOperator::Eq {
         return None;
     }
     let lhs = expr.child(0);
     let rhs = expr.child(1);
-    if lhs.is_root() {
-        rhs.as_opt::<Literal>().filter(|value| value.is_valid())
+    let value = if lhs.is_root() {
+        rhs.as_opt::<Literal>()
     } else if rhs.is_root() {
-        lhs.as_opt::<Literal>().filter(|value| value.is_valid())
+        lhs.as_opt::<Literal>()
     } else {
         None
-    }
+    }?;
+    // Parquet's Bloom filter hashes floating-point bits, including the sign of zero.
+    (value.is_valid()
+        && options.compare_mode().agrees_with_total_order(
+            options.operator(),
+            value.dtype(),
+            Some(value),
+        ))
+    .then_some(value)
 }
 
 /// Checks a logical Vortex scalar using Parquet's physical Bloom-filter representation.
