@@ -825,6 +825,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_reader_releases_completed_query_sources() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let reader = ReaderProofs::new(false);
+        let source = Arc::new(Threshold {
+            value: AtomicUsize::new(5),
+            with_null: true,
+        });
+        let weak = Arc::downgrade(&source);
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let expr = dynamic_expression(source as Arc<dyn DynamicExpressionSource>, [root()])
+            .bind(&dtype)?;
+        let first = reader.get(&expr, &session);
+        let second = reader.get(&expr, &session);
+        assert!(Arc::ptr_eq(&first, &second));
+        first.get(&session)?;
+        drop((expr, first, second));
+        assert!(weak.upgrade().is_none());
+        drop(reader);
+        Ok(())
+    }
+
+    #[test]
     fn reused_page_proof_binds_each_page_and_follows_dynamic_generations() -> VortexResult<()> {
         let session = VortexSession::default();
         let rewrites = Arc::new(AtomicUsize::new(0));

@@ -182,6 +182,7 @@ impl ParquetFieldReader {
                 layout.segment_ids().len()
             ));
         }
+        let pruning_proofs = ReaderProofs::new(layout.data().ctx.options.retain_pruning_proofs());
         Ok(Self {
             layout,
             name,
@@ -191,7 +192,7 @@ impl ParquetFieldReader {
             page_pruning_indexes: Arc::new(OnceLock::new()),
             offset_indexes: Arc::new(OnceLock::new()),
             dictionary_values: Arc::new(OnceLock::new()),
-            pruning_proofs: ReaderProofs::default(),
+            pruning_proofs,
         })
     }
 
