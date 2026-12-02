@@ -1055,6 +1055,7 @@ fn read_compressed_locations<R: ChunkReader>(
     reader: &R,
     column_metadata: &ColumnChunkMetaData,
     locations: &[PageLocation],
+    selected_pages: &[usize],
 ) -> VortexResult<Vec<LazyParquetPage>> {
     let mut pages = Vec::new();
     if let Some(dictionary_offset) = column_metadata.dictionary_page_offset() {
@@ -1076,7 +1077,8 @@ fn read_compressed_locations<R: ChunkReader>(
             }
         }
     }
-    for location in locations {
+    for &page in selected_pages {
+        let location = &locations[page];
         let offset = u64::try_from(location.offset)?;
         let length = u64::try_from(location.compressed_page_size)?;
         let (page, consumed) =
@@ -1137,7 +1139,7 @@ pub(crate) fn decode_selected_chunk(
     dtype: &DType,
     row_count: u64,
     all_locations: &[PageLocation],
-    selected_locations: Vec<PageLocation>,
+    selected_pages: &[usize],
     row_range: &std::ops::Range<usize>,
     mask: &Mask,
     options: ReaderOptions,
@@ -1157,7 +1159,12 @@ pub(crate) fn decode_selected_chunk(
     {
         return Ok(None);
     }
-    let pages = read_compressed_locations(&chunk_reader, column_metadata, &selected_locations)?;
+    let pages = read_compressed_locations(
+        &chunk_reader,
+        column_metadata,
+        all_locations,
+        selected_pages,
+    )?;
     let Some(array) = decode_page_reader(
         pages,
         descriptor,
@@ -1172,13 +1179,8 @@ pub(crate) fn decode_selected_chunk(
     };
 
     let mut selected = BitBufferMut::with_capacity(array.len());
-    for location in &selected_locations {
-        let Some(page) = all_locations
-            .iter()
-            .position(|candidate| candidate.offset == location.offset)
-        else {
-            return Ok(None);
-        };
+    for &page in selected_pages {
+        let location = &all_locations[page];
         let start = usize::try_from(location.first_row_index)?;
         let end = all_locations
             .get(page + 1)
