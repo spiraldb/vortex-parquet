@@ -29,9 +29,9 @@
 //!                  └─ ParquetIndexedPages or ParquetHeaderPages
 //! ```
 //!
-//! Nothing is rewritten and no Vortex footer is serialized. Generic `ChunkedLayout` and
-//! `StructLayout` nodes retain Vortex's split and expression machinery. Open prefetches the footer;
-//! page indexes and chained page headers are discovered through distinct lazy page-set layouts.
+//! The scan reads the original Parquet data. Vortex uses `ChunkedLayout` and `StructLayout` nodes
+//! to split scans and evaluate expressions. The reader starts with a 128 KiB suffix when it opens
+//! the file. During a scan, the page-set layouts use page indexes or page headers to find pages.
 //!
 //! # Status
 //!
@@ -137,7 +137,7 @@ const MAGIC: &[u8; 4] = b"PAR1";
 /// The fixed-size tail holding the footer length and the trailing magic.
 const FOOTER_TAIL_LEN: u64 = 8;
 
-/// The initial suffix read, including the footer length and trailing magic.
+/// The maximum number of bytes in the first footer read.
 const FOOTER_PREFETCH_LEN: u64 = 128 * 1024;
 
 /// The Parquet reader.
@@ -542,8 +542,7 @@ fn open_prepared(
         .map_or(0, |fields| fields.nfields());
     let schema = metadata.file_metadata().schema_descr();
 
-    // Footer-known physical objects and lazy discovery inputs are represented explicitly. Page
-    // children are not enumerated here: open only decodes the footer.
+    // Use the byte ranges in the footer to build the layout. Find individual pages during a scan.
     let row_group_count = metadata.row_groups().len();
     // Bounded as well as saturating. Saturating stops the multiply from wrapping; the bound stops a
     // footer claiming an absurd row-group count from turning a capacity *hint* into an arbitrarily
@@ -848,8 +847,8 @@ fn view_typed_field(field: &arrow_schema::Field) -> arrow_schema::Field {
 
 /// Reads and parses the Parquet footer.
 ///
-/// Prefetches a suffix and fetches the missing prefix if the footer is larger. Page headers and
-/// indexes are still decoded lazily, even if some of their bytes fall within the suffix.
+/// Reads a suffix first. If the footer starts before the suffix, reads the bytes between the
+/// start of the footer and the start of the suffix. The scan decodes page headers and indexes.
 async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
     if file.size() < FOOTER_TAIL_LEN + MAGIC.len() as u64 {
         vortex_bail!(
@@ -862,7 +861,7 @@ async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
     let suffix_start = file.size().saturating_sub(FOOTER_PREFETCH_LEN);
     vortex_ensure!(
         u64::try_from(suffix.len())? == file.size() - suffix_start,
-        "unexpected length when reading the Parquet footer suffix"
+        "Incorrect byte count for the Parquet footer suffix"
     );
     let (suffix_metadata, footer_tail) = suffix
         .as_ref()
@@ -888,7 +887,7 @@ async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
         let prefix = file.read_range(footer_start..suffix_start).await?;
         vortex_ensure!(
             prefix.len() == metadata_len - suffix_metadata.len(),
-            "unexpected length when reading the Parquet footer prefix"
+            "Incorrect byte count for the Parquet footer prefix"
         );
         let mut buffer = Vec::with_capacity(metadata_len);
         buffer.extend_from_slice(prefix.as_ref());

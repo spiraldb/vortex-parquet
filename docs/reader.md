@@ -16,12 +16,17 @@ ParquetFile
                     or ParquetHeaderPages lazy chained-header discovery
 ```
 
-Opening reads the last 128 KiB, or the whole file if it is shorter. If the footer extends before
-that suffix, opening fetches the missing prefix. Opening parses only footer metadata, so page
-indexes, headers, and payloads are still decoded lazily. The footer's index locations select the
-indexed-pages layout. Without an offset index the header-pages layout defers the sequential header
-walk until the column chunk is actually read. `ParquetFormat::open_file` returns both the inspectable
-root layout and its reader. `ParquetFormat::open` returns just the reader.
+When the reader opens a file, it reads the last 128 KiB. If the file has less than 128 KiB,
+the reader reads all of it. If the footer starts before the suffix, the reader reads the bytes
+between the start of the footer and the start of the suffix. The reader decodes only the footer
+metadata when it opens the file.
+
+If the footer has the location of an offset index, the reader uses the indexed-pages layout.
+If there is no offset index, the reader uses the header-pages layout. In this layout, the reader
+reads the page headers in order when the scan reads the column chunk.
+
+The `ParquetFormat::open_file` function returns the root layout and its reader.
+The `ParquetFormat::open` function returns only the reader.
 
 For a flat field, each compressed data page becomes a lazy `vortex.parquet.page` array. Constructing
 the array parses only its header and retains its compressed payload, dictionary page,
