@@ -845,10 +845,11 @@ fn view_typed_field(field: &arrow_schema::Field) -> arrow_schema::Field {
         .with_metadata(field.metadata().clone())
 }
 
-/// Reads and parses the Parquet footer.
+/// The reader reads and parses the Parquet footer.
 ///
-/// Reads a suffix first. If the footer starts before the suffix, reads the bytes between the
-/// start of the footer and the start of the suffix. The scan decodes page headers and indexes.
+/// The reader reads a suffix first. If the footer starts before the suffix, the reader reads the
+/// bytes between the start of the footer and the start of the suffix. The scan decodes page headers
+/// and indexes.
 async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
     if file.size() < FOOTER_TAIL_LEN + MAGIC.len() as u64 {
         vortex_bail!(
