@@ -5,7 +5,7 @@
 //! [`FileHandle`] carries the three things opening a Parquet file needs: a random-access reader, the
 //! file's length, and the session whose runtime drives the I/O. It exists as a type rather than as
 //! three arguments so that the eager footer reads and the lazy segment reads are expressed against
-//! the same object — the first through exact footer-range reads, the second through
+//! the same object — the first through direct byte-range reads, the second through
 //! [`segment_source`](FileHandle::segment_source).
 
 use std::fmt::Debug;

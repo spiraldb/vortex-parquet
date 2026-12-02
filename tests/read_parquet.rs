@@ -41,6 +41,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::data_type::ByteArray;
 use parquet::data_type::ByteArrayType;
+use parquet::file::metadata::FooterTail;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::properties::WriterVersion;
@@ -564,31 +566,80 @@ fn the_layout_models_file_row_group_column_chunk_and_lazy_pages() {
 }
 
 #[test]
-fn open_reads_only_the_footer() {
+fn open_prefetches_footer_and_fetches_only_the_missing_prefix() {
     block_on(|handle| async move {
+        const SUFFIX_LEN: u64 = 128 * 1024;
         let session = VortexSession::default().with_handle(handle);
-        let bytes = write_parquet(&flat_table(), 16);
-        let size = bytes.len() as u64;
-        let reads = Arc::new(Mutex::new(Vec::new()));
-        let read = RecordingReadAt {
-            data: bytes,
-            reads: Arc::clone(&reads),
-        };
+        let ids = Arc::new(Int64Array::from_iter_values(0..20_000)) as ArrowArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        for needs_prefix in [false, true] {
+            let properties = WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .set_key_value_metadata(needs_prefix.then(|| {
+                    vec![KeyValue::new(
+                        "footer-padding".to_owned(),
+                        "s".repeat(usize::try_from(SUFFIX_LEN).unwrap()),
+                    )]
+                }))
+                .build();
+            let bytes = write_parquet_with_properties(&batch, properties);
+            let size = bytes.len() as u64;
+            assert!(size > SUFFIX_LEN);
+            let tail = bytes.as_ref().last_chunk::<8>().unwrap();
+            let footer_len = FooterTail::try_new(tail).unwrap().metadata_length() as u64;
+            assert_eq!(footer_len + 8 > SUFFIX_LEN, needs_prefix);
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let read = RecordingReadAt {
+                data: bytes,
+                reads: Arc::clone(&reads),
+            };
 
-        ParquetFormat::new()
-            .open_file(FileHandle::new(Arc::new(read), size, session))
-            .await
-            .unwrap();
+            let opened = ParquetFormat::new()
+                .open_file(FileHandle::new(Arc::new(read), size, session.clone()))
+                .await
+                .unwrap();
+            assert_eq!(opened.reader.row_count(), 20_000);
 
-        let reads = reads.lock();
-        assert_eq!(reads.len(), 2, "open performed non-footer I/O: {reads:?}");
-        assert_eq!(reads[0], size - 8..size);
-        assert_eq!(reads[1].end, size - 8);
+            let suffix_start = size - SUFFIX_LEN;
+            let reads = reads.lock();
+            assert_eq!(reads.len(), 1 + usize::from(needs_prefix));
+            assert_eq!(reads[0], suffix_start..size);
+            if needs_prefix {
+                assert_eq!(reads[1], size - 8 - footer_len..suffix_start);
+            }
+        }
     })
 }
 
 #[test]
-fn footer_statistics_prune_a_row_group_without_reading_payloads() {
+fn invalid_footer_stops_after_the_initial_suffix() {
+    block_on(|handle| async move {
+        let session = VortexSession::default().with_handle(handle);
+        for (bytes, expected_reads, error) in [
+            (&b"PAR1"[..], 0, "too short to hold a footer"),
+            (&b"PAR1\x00\x00\x00\x00oops"[..], 1, "trailing magic"),
+            (
+                &b"PAR1\x00\x00\x00\x7fPAR1"[..],
+                1,
+                "footer claims to be longer than the file",
+            ),
+        ] {
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let read = RecordingReadAt {
+                data: ByteBuffer::copy_from(bytes),
+                reads: Arc::clone(&reads),
+            };
+            let file = FileHandle::new(Arc::new(read), bytes.len() as u64, session.clone());
+            let actual = vortex_parquet::file_metadata(&file).await.unwrap_err();
+            assert!(actual.to_string().contains(error), "{actual}");
+            assert_eq!(reads.lock().len(), expected_reads);
+        }
+    })
+}
+
+#[test]
+fn footer_statistics_prune_a_row_group_without_additional_reads() {
     block_on(|handle| async move {
         let session = VortexSession::default().with_handle(handle);
         let bytes = write_parquet(&flat_table(), 40);
@@ -605,7 +656,7 @@ fn footer_statistics_prune_a_row_group_without_reading_payloads() {
             ))
             .await
             .unwrap();
-        assert_eq!(reads.lock().len(), 2);
+        assert_eq!(reads.lock().as_slice(), std::slice::from_ref(&(0..size)));
 
         let result = scan(
             &session,
@@ -616,12 +667,7 @@ fn footer_statistics_prune_a_row_group_without_reading_payloads() {
         .unwrap();
 
         assert_eq!(result.len(), 0);
-        assert_eq!(
-            reads.lock().len(),
-            2,
-            "an impossible footer predicate read non-footer bytes: {:?}",
-            reads.lock()
-        );
+        assert_eq!(reads.lock().as_slice(), std::slice::from_ref(&(0..size)));
     })
 }
 
