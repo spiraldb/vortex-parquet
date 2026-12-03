@@ -29,9 +29,9 @@
 //!                  └─ ParquetIndexedPages or ParquetHeaderPages
 //! ```
 //!
-//! Nothing is rewritten and no Vortex footer is serialized. Generic `ChunkedLayout` and
-//! `StructLayout` nodes retain Vortex's split and expression machinery. Open reads only the footer;
-//! page indexes and chained page headers are discovered through distinct lazy page-set layouts.
+//! The scan reads the original Parquet data. Vortex uses `ChunkedLayout` and `StructLayout` nodes
+//! to split scans and evaluate expressions. The reader starts with a 128 KiB suffix when it opens
+//! the file. During a scan, the page-set layouts use page indexes or page headers to find pages.
 //!
 //! # Status
 //!
@@ -136,6 +136,9 @@ const MAGIC: &[u8; 4] = b"PAR1";
 
 /// The fixed-size tail holding the footer length and the trailing magic.
 const FOOTER_TAIL_LEN: u64 = 8;
+
+/// The maximum number of bytes in the first footer read.
+const FOOTER_PREFETCH_LEN: u64 = 128 * 1024;
 
 /// The Parquet reader.
 ///
@@ -539,8 +542,7 @@ fn open_prepared(
         .map_or(0, |fields| fields.nfields());
     let schema = metadata.file_metadata().schema_descr();
 
-    // Footer-known physical objects and lazy discovery inputs are represented explicitly. Page
-    // children are not enumerated here: open is permitted to read only the footer.
+    // Use the byte ranges in the footer to build the layout. Find individual pages during a scan.
     let row_group_count = metadata.row_groups().len();
     // Bounded as well as saturating. Saturating stops the multiply from wrapping; the bound stops a
     // footer claiming an absurd row-group count from turning a capacity *hint* into an arbitrarily
@@ -843,10 +845,11 @@ fn view_typed_field(field: &arrow_schema::Field) -> arrow_schema::Field {
         .with_metadata(field.metadata().clone())
 }
 
-/// Reads and parses the Parquet footer.
+/// The reader reads and parses the Parquet footer.
 ///
-/// Reads exactly the fixed tail and serialized footer metadata. Data pages and page indexes are
-/// outside this range and are never touched by open.
+/// The reader reads a suffix first. If the footer starts before the suffix, the reader reads the
+/// bytes between the start of the footer and the start of the suffix. The scan decodes page headers
+/// and indexes.
 async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
     if file.size() < FOOTER_TAIL_LEN + MAGIC.len() as u64 {
         vortex_bail!(
@@ -855,32 +858,47 @@ async fn read_footer(file: &FileHandle) -> VortexResult<Arc<ParquetMetaData>> {
         );
     }
 
-    let tail = file
-        .read_range(file.size() - FOOTER_TAIL_LEN..file.size())
-        .await?;
-    let footer_tail: [u8; 8] = tail
+    let suffix = file.read_suffix(FOOTER_PREFETCH_LEN).await?;
+    let suffix_start = file.size().saturating_sub(FOOTER_PREFETCH_LEN);
+    vortex_ensure!(
+        u64::try_from(suffix.len())? == file.size() - suffix_start,
+        "Incorrect byte count for the Parquet footer suffix"
+    );
+    let (suffix_metadata, footer_tail) = suffix
         .as_ref()
-        .try_into()
-        .map_err(|_| vortex_err!("internal error: the footer tail was not 8 bytes"))?;
+        .split_last_chunk::<8>()
+        .ok_or_else(|| vortex_err!("internal error: the footer tail was not 8 bytes"))?;
     if &footer_tail[4..] != MAGIC {
         vortex_bail!("not a Parquet file: the trailing magic bytes are not PAR1");
     }
 
-    let metadata_len = u64::try_from(
-        FooterTail::try_new(&footer_tail)
-            .map_err(|e| vortex_err!("failed to decode the Parquet footer length: {e}"))?
-            .metadata_length(),
-    )?;
+    let metadata_len = FooterTail::try_new(footer_tail)
+        .map_err(|e| vortex_err!("failed to decode the Parquet footer length: {e}"))?
+        .metadata_length();
 
     let footer_end = file.size() - FOOTER_TAIL_LEN;
     let footer_start = footer_end
-        .checked_sub(metadata_len)
+        .checked_sub(u64::try_from(metadata_len)?)
         .ok_or_else(|| vortex_err!("the Parquet footer claims to be longer than the file"))?;
 
-    let footer_bytes = file.read_range(footer_start..footer_end).await?;
+    let assembled;
+    let footer_bytes = if let Some(start) = suffix_metadata.len().checked_sub(metadata_len) {
+        &suffix_metadata[start..]
+    } else {
+        let prefix = file.read_range(footer_start..suffix_start).await?;
+        vortex_ensure!(
+            prefix.len() == metadata_len - suffix_metadata.len(),
+            "Incorrect byte count for the Parquet footer prefix"
+        );
+        let mut buffer = Vec::with_capacity(metadata_len);
+        buffer.extend_from_slice(prefix.as_ref());
+        buffer.extend_from_slice(suffix_metadata);
+        assembled = buffer;
+        assembled.as_slice()
+    };
 
     Ok(Arc::new(
-        ParquetMetaDataReader::decode_metadata(footer_bytes.as_ref())
+        ParquetMetaDataReader::decode_metadata(footer_bytes)
             .map_err(|e| vortex_err!("failed to decode the Parquet footer: {e}"))?,
     ))
 }
