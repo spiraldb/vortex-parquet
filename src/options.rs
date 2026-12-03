@@ -49,6 +49,7 @@ pub struct ReaderOptions {
     selective_decode_threshold: f64,
     filter_kernel_thresholds: [f64; ENCODING_COUNT],
     snappy_decoder: Option<SnappyDecoderKind>,
+    retain_pruning_proofs: bool,
 }
 
 impl Default for ReaderOptions {
@@ -60,11 +61,26 @@ impl Default for ReaderOptions {
             // is reserved for sparse masks, where it avoids enough value work to repay its runs.
             filter_kernel_thresholds: [0.1; ENCODING_COUNT],
             snappy_decoder: None,
+            retain_pruning_proofs: true,
         }
     }
 }
 
 impl ReaderOptions {
+    /// Controls whether the reader keeps prepared pruning proofs between evaluations.
+    ///
+    /// Disable retention for a file reader that multiple queries share. Active evaluations
+    /// can still share proofs. The proof cache releases each query expression when its
+    /// evaluations end.
+    pub fn with_pruning_proof_retention(mut self, retain: bool) -> Self {
+        self.retain_pruning_proofs = retain;
+        self
+    }
+
+    pub(crate) fn retain_pruning_proofs(&self) -> bool {
+        self.retain_pruning_proofs
+    }
+
     /// Uses the host's Snappy implementation for lazy flat pages. Other codecs and the nested
     /// Arrow fallback continue to use parquet-rs. The callback receives a correctly sized output.
     pub fn with_snappy_decoder(mut self, decoder: SnappyDecoder) -> Self {

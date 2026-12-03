@@ -73,23 +73,45 @@ impl SessionVar for SharedProofs {
     }
 }
 
-/// Keeps prepared proofs alive with the query's readers, outside the owning session.
+/// Keeps prepared proofs alive for a query reader or an active evaluation.
 ///
 /// The session's lookup holds neither a proof nor its predicate strongly, avoiding a
-/// session -> proof -> session cycle. Reader construction is query-scoped in the data source.
-#[derive(Debug, Default)]
-pub(crate) struct ReaderProofs(Mutex<HashMap<ExactBoundExpr, Arc<PreparedProof>>>);
+/// session -> proof -> session cycle.
+#[derive(Debug)]
+pub(crate) struct ReaderProofs(Option<Mutex<HashMap<ExactBoundExpr, Arc<PreparedProof>>>>);
+
+#[cfg(test)]
+impl Default for ReaderProofs {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
 
 impl ReaderProofs {
+    pub(crate) fn new(retain: bool) -> Self {
+        Self(retain.then(Mutex::default))
+    }
+
     pub(crate) fn get(
         &self,
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> Arc<PreparedProof> {
-        let mut local = self.0.lock();
+        let Some(local) = &self.0 else {
+            return SharedProofs::get(expr, session);
+        };
+        let mut local = local.lock();
         if let Some(proof) = local.get(expr as &dyn ExactKey) {
             return Arc::clone(proof);
         }
+        let proof = SharedProofs::get(expr, session);
+        local.insert(ExactBoundExpr(expr.clone()), Arc::clone(&proof));
+        proof
+    }
+}
+
+impl SharedProofs {
+    fn get(expr: &BoundExpression, session: &VortexSession) -> Arc<PreparedProof> {
         // Structural identity includes bound logical types and dynamic-source identity. It also
         // matches equivalent trees bound independently for different files. The hash only chooses
         // a bucket: compare the full expression after upgrading a weak proof, so collisions are safe.
@@ -103,18 +125,15 @@ impl ReaderProofs {
                 .iter()
                 .find_map(|weak| weak.upgrade().filter(|proof| proof.expr == *expr))
         });
-        let proof = if let Some(proof) = proof {
-            proof
-        } else {
-            entries.retain(|_, bucket| {
-                bucket.retain(|weak| weak.strong_count() != 0);
-                !bucket.is_empty()
-            });
-            let proof = Arc::new(PreparedProof::new(expr.clone()));
-            entries.entry(key).or_default().push(Arc::downgrade(&proof));
-            proof
-        };
-        local.insert(ExactBoundExpr(expr.clone()), Arc::clone(&proof));
+        if let Some(proof) = proof {
+            return proof;
+        }
+        entries.retain(|_, bucket| {
+            bucket.retain(|weak| weak.strong_count() != 0);
+            !bucket.is_empty()
+        });
+        let proof = Arc::new(PreparedProof::new(expr.clone()));
+        entries.entry(key).or_default().push(Arc::downgrade(&proof));
         proof
     }
 }
