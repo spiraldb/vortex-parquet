@@ -6,7 +6,7 @@ cargo clippy --locked --workspace --all-targets --features vortex-parquet-duckdb
 cargo +nightly-2026-11-13 fmt --all
 ```
 
-Vortex is pinned to develop commit `7b5dc3a10157aaabdca81fca3db76f9ce8eb3769`, using Rust 1.100.0.
+Vortex is pinned to develop commit `e5d63ba531af2c20b7fa51a4dc8eec4a0845b0ad`, using Rust 1.100.0.
 The DataFusion adapter comes from the same upstream revision, using DataFusion 56 and Arrow 60.
 Parquet's experimental page API stays on 58.4; its nested fallback transfers buffers to Vortex's
 Arrow 60 through the Arrow C Data Interface. The DuckDB exporter consumes Vortex arrays directly.

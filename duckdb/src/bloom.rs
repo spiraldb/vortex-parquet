@@ -20,6 +20,7 @@ use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::kernel::SupportsFn;
 use vortex::array::matcher::Matcher;
 use vortex::array::validity::Validity;
 use vortex::buffer::BitBuffer;
@@ -141,6 +142,10 @@ impl ScalarFnVTable for DuckDBBloom {
     }
     fn return_dtype(&self, _: &Self::Options, _: &[DType]) -> VortexResult<DType> {
         Ok(DType::Bool(Nullability::NonNullable))
+    }
+    fn supports(&self, _: SupportsFn<'_>, _: &Self::Options, _: &[DType]) -> bool {
+        // The probe admits every row for keys it cannot hash.
+        true
     }
     fn is_strict(&self, _: &Self::Options) -> bool {
         false

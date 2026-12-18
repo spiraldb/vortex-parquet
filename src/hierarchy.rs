@@ -7,20 +7,21 @@
 //! or header-discovered pages, whose chained headers are walked only after the chunk is selected.
 //! Actual data pages become encoding-specific arrays from [`crate::pages`] during execution.
 
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::ops::Range;
 use std::sync::Arc;
 
 use parquet::basic::Compression;
 use parquet::basic::Type as PhysicalType;
-use vortex::array::EmptyMetadata;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::error::vortex_panic;
+use vortex::layout::EmptyLayoutData;
 use vortex::layout::Layout;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserializeArgs;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
 use vortex::layout::LayoutReaderContext;
@@ -54,6 +55,12 @@ pub struct RowGroupData {
     pub index: usize,
 }
 
+impl Display for RowGroupData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index={}", self.index)
+    }
+}
+
 /// A row-group layout with one transparent struct child.
 pub type ParquetRowGroupLayout = Layout<ParquetRowGroup>;
 
@@ -78,6 +85,12 @@ pub struct ColumnChunkData {
     pub column_index: Option<Range<u64>>,
     /// Split-block Bloom-filter range referenced by the footer, if present.
     pub bloom_filter: Option<Range<u64>>,
+}
+
+impl Display for ColumnChunkData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "leaf={}, codec={}", self.leaf, self.compression)
+    }
 }
 
 /// A physical column chunk with one lazily discovered page-set child.
@@ -112,25 +125,22 @@ pub struct PageSetData {
     pub execution: PageExecutionData,
 }
 
+impl Display for PageSetData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bytes={}..{}",
+            self.chunk_range.start, self.chunk_range.end
+        )
+    }
+}
+
 impl VTable for ParquetFile {
-    type LayoutData = ();
-    type Metadata = EmptyMetadata;
+    type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.parquet.file");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        _args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        vortex_bail!("Parquet file layouts are constructed in memory")
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -165,23 +175,10 @@ impl VTable for ParquetFile {
 
 impl VTable for ParquetRowGroup {
     type LayoutData = RowGroupData;
-    type Metadata = EmptyMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.parquet.row-group");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        _args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        vortex_bail!("Parquet row-group layouts are constructed in memory")
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -216,23 +213,10 @@ impl VTable for ParquetRowGroup {
 
 impl VTable for ParquetColumnChunk {
     type LayoutData = ColumnChunkData;
-    type Metadata = EmptyMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.parquet.column-chunk");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        _args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        vortex_bail!("Parquet column-chunk layouts are constructed in memory")
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -266,26 +250,13 @@ impl VTable for ParquetColumnChunk {
 }
 
 macro_rules! page_set_vtable {
-    ($vtable:ty, $id:literal, $description:literal) => {
+    ($vtable:ty, $id:literal) => {
         impl VTable for $vtable {
             type LayoutData = PageSetData;
-            type Metadata = EmptyMetadata;
 
             fn id(&self) -> LayoutId {
                 static ID: CachedId = CachedId::new($id);
                 *ID
-            }
-
-            fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-                EmptyMetadata
-            }
-
-            fn deserialize(
-                &self,
-                _args: &LayoutDeserializeArgs<'_>,
-                _metadata: &EmptyMetadata,
-            ) -> VortexResult<Self::LayoutData> {
-                vortex_bail!($description)
             }
 
             fn child_dtype(_layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -317,16 +288,8 @@ macro_rules! page_set_vtable {
     };
 }
 
-page_set_vtable!(
-    ParquetIndexedPages,
-    "vortex.parquet.pages.indexed",
-    "indexed page layouts are constructed in memory"
-);
-page_set_vtable!(
-    ParquetHeaderPages,
-    "vortex.parquet.pages.headers",
-    "header page layouts are constructed in memory"
-);
+page_set_vtable!(ParquetIndexedPages, "vortex.parquet.pages.indexed");
+page_set_vtable!(ParquetHeaderPages, "vortex.parquet.pages.headers");
 
 /// Constructs the root Parquet-file wrapper.
 pub fn file_layout(dtype: DType, row_count: u64, child: LayoutRef) -> ParquetFileLayout {
@@ -336,7 +299,7 @@ pub fn file_layout(dtype: DType, row_count: u64, child: LayoutRef) -> ParquetFil
         row_count,
         Vec::new(),
         layout_children(vec![child]),
-        (),
+        EmptyLayoutData,
     )
     .into_typed()
 }
