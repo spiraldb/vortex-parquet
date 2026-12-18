@@ -27,18 +27,17 @@
 //! `StructReader` can still project *into* it, because expression evaluation happens on the decoded
 //! array.
 
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::sync::Arc;
 
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::file::metadata::ParquetMetaData;
-use vortex::array::EmptyMetadata;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::layout::Layout;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserializeArgs;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
 use vortex::layout::LayoutReaderContext;
@@ -140,6 +139,16 @@ pub struct ParquetFieldData {
     pub bloom_filters: Vec<BloomFilterSegment>,
     /// Wire dtype of each physical column-chunk child.
     pub physical_dtypes: Vec<DType>,
+}
+
+impl Display for ParquetFieldData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "row_group={}, column={}",
+            self.row_group, self.root_column
+        )
+    }
 }
 
 impl ParquetFieldData {
@@ -268,30 +277,10 @@ pub type ParquetFieldLayout = Layout<ParquetField>;
 
 impl VTable for ParquetField {
     type LayoutData = ParquetFieldData;
-    type Metadata = EmptyMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.parquet.field");
         *ID
-    }
-
-    fn metadata(_layout: &Layout<Self>) -> Self::Metadata {
-        EmptyMetadata
-    }
-
-    fn deserialize(
-        &self,
-        _args: &LayoutDeserializeArgs<'_>,
-        _metadata: &EmptyMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        // These layouts describe bytes in a Parquet file and are built in memory by [`crate::open`];
-        // they are never written into a Vortex footer, so there is nothing to deserialize them from.
-        // Reaching here means someone registered this vtable in a session and tried to read a Vortex
-        // file that claims to contain it.
-        vortex_bail!(
-            "vortex.parquet.field layouts are constructed in memory from a Parquet footer and \
-             cannot be deserialized from a Vortex file"
-        )
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {

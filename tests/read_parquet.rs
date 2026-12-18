@@ -85,15 +85,15 @@ use vortex::expr::dynamic;
 use vortex::expr::eq;
 use vortex::expr::get_item;
 use vortex::expr::gt_eq;
+use vortex::expr::in_list;
 use vortex::expr::like;
-use vortex::expr::list_contains_opts;
+use vortex::expr::list_contains;
 use vortex::expr::lit;
 use vortex::expr::not_eq;
 use vortex::expr::or;
 use vortex::expr::root;
 use vortex::expr::stats::Precision;
 use vortex::expr::stats::Stat;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::io::VortexReadAt;
 use vortex::io::runtime::single::block_on;
 use vortex::io::session::RuntimeSessionExt;
@@ -1142,20 +1142,14 @@ fn dictionary_pages_reduce_lazily_to_native_dict_for_property_driven_pushdown() 
                             .collect(),
                         Nullability::NonNullable,
                     );
+                    let membership = if sql_null_semantics {
+                        in_list(root(), lit(set))
+                    } else {
+                        list_contains(lit(set), root())
+                    };
                     let predicate = needles
                         .clone()
-                        .apply_bound(
-                            &list_contains_opts(
-                                lit(set),
-                                root(),
-                                ListContainsOptions {
-                                    sql_null_semantics,
-                                    ..ListContainsOptions::default()
-                                },
-                            )
-                            .bind(needles.dtype())
-                            .unwrap(),
-                        )
+                        .apply_bound(&membership.bind(needles.dtype()).unwrap())
                         .unwrap();
                     // Exercise direct scan execution: no recursive optimizer runs first.
                     let predicate = predicate.execute_until::<Dict>(&mut ctx).unwrap();
